@@ -36,7 +36,7 @@ wheels = [
 [[package]]
 name = "archipelago"
 version = "0.3.0"
-source = { git = "https://github.com/FYP-Archipelago/archipelago#30be653d96089a3dea612f2352370802b9965807" }
+source = { git = "https://github.com/Archipelago-Framework/archipelago#30be653d96089a3dea612f2352370802b9965807" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
@@ -66,7 +66,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "archipelago", git = "https://github.com/FYP-Archipelago/archipelago" },
+    { name = "archipelago", git = "https://github.com/Archipelago-Framework/archipelago" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },

@@ -17,7 +17,7 @@ dev = ["pre-commit", "pytest>=9.1", "ruff==0.17.2"]
 package = false
 
 [tool.uv.sources]
-archipelago = { git = "https://github.com/FYP-Archipelago/archipelago" }
+archipelago = { git = "https://github.com/Archipelago-Framework/archipelago" }
 
 [tool.ruff]
 line-length = 150

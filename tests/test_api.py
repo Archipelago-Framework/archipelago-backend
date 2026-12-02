@@ -8,13 +8,15 @@ import httpx
 import psycopg
 import pytest
 import redis
-from archipelago import Config
+from archipelago import AttractorAnalysis, Config, Result, cluster_run
 
 from app import runner as runner_client
 from app.db import queries
 from app.main import app
 from app.models import CreateRun
-from tests.conftest import FakeRunner
+from app.redis_names import FINAL, clustered_key
+from app.worker import __main__ as worker_main
+from tests.conftest import FakeRunner, push_logs, split_logs
 
 pytestmark = pytest.mark.anyio
 
@@ -49,21 +51,40 @@ async def seed_run(status: str = "queued", stream: bool = True) -> None:
         await queries.advance_status(app.state.pool, RUN_ID, status)
 
 
-async def test_create_run_enqueues_the_job_before_starting_the_runner(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+@pytest.mark.parametrize(
+    ("attractors", "expected"),
+    [
+        pytest.param({}, {"enabled": True, "min_stall_evaluations": 100, "coordinate_epsilon": 1e-5}, id="defaults"),
+        pytest.param(
+            {"attractors": {"enabled": False, "min_stall_evaluations": 12, "coordinate_epsilon": 0.002}},
+            {"enabled": False, "min_stall_evaluations": 12, "coordinate_epsilon": 0.002},
+            id="custom",
+        ),
+    ],
+)
+async def test_create_run_enqueues_the_job_before_starting_the_runner(
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, attractors: dict[str, Any], expected: dict[str, Any]
+) -> None:
     jobs_at_start: list[int] = []
     runner.on_start = lambda: jobs_at_start.append(sync_redis.xlen("pending_runs"))
+    clustering = {**BODY["clustering"], **attractors}
 
-    r = await api.post("/runs", json=BODY)
+    r = await api.post("/runs", json={**BODY, "clustering": clustering})
 
     assert r.status_code == 202
     run = r.json()
     assert run["status"] == "running"
-    assert run["clustering"] == Config(lsh=True).model_dump(mode="json")
+    assert run["clustering"] == Config.model_validate(clustering).model_dump(mode="json")
+    assert run["clustering"]["attractors"] == expected
+    saved = await api.get(f"/runs/{run['run_id']}")
+    assert saved.status_code == 200
+    assert saved.json()["clustering"] == run["clustering"]
     assert jobs_at_start == [1]
     [(_, job)] = sync_redis.xrange("pending_runs")
     assert job[b"run_id"].decode() == run["run_id"]
     assert job[b"stream"] == b"true"
-    assert Config.model_validate_json(job[b"config"]) == Config(lsh=True)
+    assert json.loads(job[b"config"]) == run["clustering"]
+    assert runner.started == {"run_id": run["run_id"], "preset": BODY["preset"], "overrides": BODY["run_settings"]}
 
 
 async def test_create_run_stores_the_trimmed_run_name(api: httpx.AsyncClient) -> None:
@@ -273,6 +294,8 @@ async def test_failed_start_gives_502_and_fails_the_run(
     "body",
     [
         {**BODY, "clustering": {}},
+        {**BODY, "clustering": {"lsh": True, "attractors": {"min_stall_evaluations": 0}}},
+        {**BODY, "clustering": {"lsh": True, "attractors": {"coordinate_epsilon": -1}}},
         {**BODY, "unknown": 1},
         {key: value for key, value in BODY.items() if key != "run_name"},
         {**BODY, "run_name": "   "},
@@ -329,8 +352,11 @@ async def test_result_is_404_until_the_run_is_done(api: httpx.AsyncClient, statu
 
 
 @pytest.mark.parametrize(("accept", "encoding"), [("gzip", "gzip"), ("identity", None)])
-async def test_result_is_served_as_stored(api: httpx.AsyncClient, accept: str, encoding: str | None) -> None:
-    final = b'{"graph": {"nodes": [1, 2, 3]}}'
+async def test_legacy_result_is_served_as_stored(
+    api: httpx.AsyncClient, log_entries: list[dict[str, Any]], accept: str, encoding: str | None
+) -> None:
+    result = cluster_run(*split_logs(log_entries), {"lsh": True})
+    final = result.model_dump_json(exclude={"explainability": {"attractors"}}).encode()
     await seed_run()
     await queries.save_result(app.state.pool, RUN_ID, gzip.compress(final))
 
@@ -339,6 +365,52 @@ async def test_result_is_served_as_stored(api: httpx.AsyncClient, accept: str, e
     assert r.status_code == 200
     assert r.headers.get("content-encoding") == encoding
     assert r.content == final
+    assert "attractors" not in r.json()["explainability"]
+
+
+@pytest.mark.parametrize(
+    ("stream", "enabled"),
+    [pytest.param(False, True, id="batch"), pytest.param(True, True, id="streamed"), pytest.param(False, False, id="unavailable")],
+)
+async def test_attractors_reach_sse_and_the_stored_result(
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, log_entries: list[dict[str, Any]], stream: bool, enabled: bool
+) -> None:
+    clustering = {"lsh": True, "attractors": {"enabled": enabled, "min_stall_evaluations": 12}}
+    created = await api.post("/runs", json={**BODY, "stream": stream, "clustering": clustering})
+    assert created.status_code == 202
+    run_id = created.json()["run_id"]
+    path = f"/runs/{run_id}"
+    run_logs = [{**entry, "data": {**entry["data"], "run_id": run_id}} for entry in log_entries]
+    push_logs(sync_redis, run_id, run_logs)
+    runner.state = "finished"
+
+    await asyncio.to_thread(worker_main.process_next, sync_redis, "worker-1")
+
+    [(final_id, fields)] = sync_redis.xrevrange(clustered_key(run_id), count=1)
+    final = fields[FINAL]
+    attractors = Result.model_validate_json(final).explainability.attractors
+    if enabled:
+        assert isinstance(attractors, AttractorAnalysis)
+        assert attractors.settings.min_stall_evaluations == 12
+        assert attractors.episodes and attractors.edges
+    else:
+        assert attractors.status == "unavailable"
+        assert attractors.detail == "Attractor analysis is disabled"
+
+    async with asyncio.timeout(10):
+        events = await api.get(f"{path}/events")
+        while (stored := await queries.get_result_body(app.state.pool, run_id)) is None:
+            await asyncio.sleep(0.05)
+    assert events.status_code == 200
+    assert parse_sse(events.text)[-1] == ("final", final_id.decode(), json.loads(final))
+    assert gzip.decompress(stored) == final
+    result = await api.get(f"{path}/result", headers={"Accept-Encoding": "gzip"})
+    assert result.status_code == 200
+    assert result.headers["content-encoding"] == "gzip"
+    assert result.content == final
+
+    run = (await api.get(path)).json()
+    assert run["status"] == "done" and run["error"] is None
 
 
 async def test_events_replay_the_clustered_stream_and_close_after_final(api: httpx.AsyncClient, sync_redis: redis.Redis) -> None:
