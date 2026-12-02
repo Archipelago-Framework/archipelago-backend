@@ -34,10 +34,12 @@ def entry(kind: str, data: dict[str, Any], entry_id: str) -> tuple[bytes, dict[b
     return entry_id.encode(), {b"kind": kind.encode(), b"data": json.dumps(data).encode()}
 
 
-def test_batch_job_result_equals_the_module(sync_redis: redis.Redis, log_entries: list[dict[str, Any]]) -> None:
+def test_batch_job_enables_attractors_for_legacy_config(sync_redis: redis.Redis, log_entries: list[dict[str, Any]]) -> None:
     push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
+    config = CONFIG.model_dump()
+    config["attractors"]["enabled"] = False
 
-    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
+    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, json.dumps(config).encode())
 
     [only] = clustered(sync_redis)
     result = without_elapsed(only[b"final"])

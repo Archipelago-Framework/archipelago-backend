@@ -57,8 +57,8 @@ async def seed_run(status: str = "queued", stream: bool = True) -> None:
         pytest.param({}, {"enabled": True, "min_stall_evaluations": 100, "coordinate_epsilon": 1e-5}, id="defaults"),
         pytest.param(
             {"attractors": {"enabled": False, "min_stall_evaluations": 12, "coordinate_epsilon": 0.002}},
-            {"enabled": False, "min_stall_evaluations": 12, "coordinate_epsilon": 0.002},
-            id="custom",
+            {"enabled": True, "min_stall_evaluations": 12, "coordinate_epsilon": 0.002},
+            id="legacy-opt-out",
         ),
     ],
 )
@@ -74,8 +74,7 @@ async def test_create_run_enqueues_the_job_before_starting_the_runner(
     assert r.status_code == 202
     run = r.json()
     assert run["status"] == "running"
-    assert run["clustering"] == Config.model_validate(clustering).model_dump(mode="json")
-    assert run["clustering"]["attractors"] == expected
+    assert run["clustering"] == Config(lsh=True, attractors=expected).model_dump(mode="json")
     saved = await api.get(f"/runs/{run['run_id']}")
     assert saved.status_code == 200
     assert saved.json()["clustering"] == run["clustering"]
@@ -369,18 +368,28 @@ async def test_legacy_result_is_served_as_stored(
 
 
 @pytest.mark.parametrize(
-    ("stream", "enabled"),
-    [pytest.param(False, True, id="batch"), pytest.param(True, True, id="streamed"), pytest.param(False, False, id="unavailable")],
+    ("stream", "objective_recorded"),
+    [
+        pytest.param(False, True, id="batch"),
+        pytest.param(True, True, id="streamed"),
+        pytest.param(False, False, id="missing-objective-direction"),
+    ],
 )
 async def test_attractors_reach_sse_and_the_stored_result(
-    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, log_entries: list[dict[str, Any]], stream: bool, enabled: bool
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, log_entries: list[dict[str, Any]], stream: bool, objective_recorded: bool
 ) -> None:
-    clustering = {"lsh": True, "attractors": {"enabled": enabled, "min_stall_evaluations": 12}}
+    clustering = {"lsh": True, "attractors": {"min_stall_evaluations": 12}}
     created = await api.post("/runs", json={**BODY, "stream": stream, "clustering": clustering})
     assert created.status_code == 202
     run_id = created.json()["run_id"]
     path = f"/runs/{run_id}"
     run_logs = [{**entry, "data": {**entry["data"], "run_id": run_id}} for entry in log_entries]
+    if not objective_recorded:
+        for entry in run_logs:
+            if entry["data"].get("type") == "run_start":
+                entry["data"]["datasets"] = {}
+            elif entry["data"].get("type") == "generation_end":
+                del entry["data"]["maximising"]
     push_logs(sync_redis, run_id, run_logs)
     runner.state = "finished"
 
@@ -389,13 +398,13 @@ async def test_attractors_reach_sse_and_the_stored_result(
     [(final_id, fields)] = sync_redis.xrevrange(clustered_key(run_id), count=1)
     final = fields[FINAL]
     attractors = Result.model_validate_json(final).explainability.attractors
-    if enabled:
+    if objective_recorded:
         assert isinstance(attractors, AttractorAnalysis)
         assert attractors.settings.min_stall_evaluations == 12
         assert attractors.episodes and attractors.edges
     else:
         assert attractors.status == "unavailable"
-        assert attractors.detail == "Attractor analysis is disabled"
+        assert attractors.detail == "Attractor analysis unavailable: objective direction was not recorded"
 
     async with asyncio.timeout(10):
         events = await api.get(f"{path}/events")
