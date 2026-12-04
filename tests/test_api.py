@@ -422,6 +422,81 @@ async def test_attractors_reach_sse_and_the_stored_result(
     assert run["status"] == "done" and run["error"] is None
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_worker_stores_current_lon_from_the_installed_engine(
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, stream: bool
+) -> None:
+    created = await api.post("/runs", json={**BODY, "stream": stream})
+    assert created.status_code == 202
+    run_id = created.json()["run_id"]
+    start = {
+        "type": "run_start",
+        "run_id": run_id,
+        "algorithm": "pso",
+        "benchmark": "ackley",
+        "num_islands": 1,
+        "migration": {"enabled": False},
+        "datasets": {
+            "known_optimum": 0.0,
+            "maximising": False,
+            "landscape": {
+                "neighborhood": "coordinate-mesh-v1",
+                "function": "ackley",
+                "lower": [-2.0],
+                "upper": [2.0],
+                "parameters": {"a": 20, "b": 0.2, "c": 6.283185307179586},
+            },
+        },
+    }
+    evaluation = {
+        "run_id": run_id,
+        "individual_id": "origin",
+        "island_id": 0,
+        "eval_index": 0,
+        "seq": 1,
+        "t_wall": 1.0,
+        "generation": 0,
+        "fitness": 4.440892098500626e-16,
+        "parent_ids": [],
+        "genome_encoding": "real_vector",
+        "genome_repr_mode": "full",
+        "genome_repr": [0.0],
+        "genome_hash": "origin",
+    }
+    entries = [
+        {"kind": "event", "data": start},
+        {"kind": "event", "data": {"type": "island_start", "island_id": 0, "genome_encoding": "real_vector"}},
+        {"kind": "row", "data": evaluation},
+        {
+            "kind": "event",
+            "data": {
+                "type": "generation_end",
+                "island_id": 0,
+                "generation": 0,
+                "best_individual_id": "origin",
+                "best_fitness": evaluation["fitness"],
+                "best_migrant_ancestor_ids": [],
+            },
+        },
+        {"kind": "event", "data": {"type": "island_end", "island_id": 0}},
+        {"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}},
+    ]
+    push_logs(sync_redis, run_id, entries)
+    runner.state = "finished"
+    await asyncio.to_thread(worker_main.process_next, sync_redis, "worker-1")
+
+    async with asyncio.timeout(10):
+        while await queries.get_result_body(app.state.pool, run_id) is None:
+            await asyncio.sleep(0.05)
+    response = await api.get(f"/runs/{run_id}/result")
+    assert response.status_code == 200
+    lon = response.json()["lon"]
+    assert lon["target_evaluations"] == 1
+    assert lon["trajectory"]["mode"] == "shadow_local_search"
+    assert len(lon["trajectory"]["checkpoints"]) == 1
+    assert lon["island"] is None
+
+
 async def test_events_replay_the_clustered_stream_and_close_after_final(api: httpx.AsyncClient, sync_redis: redis.Redis) -> None:
     await seed_run()
     key = f"run:{RUN_ID}:clustered"
