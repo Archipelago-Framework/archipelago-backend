@@ -20,7 +20,7 @@ from app import __version__, runner
 from app.db import queries
 from app.ids import is_run_id, mint_run_id
 from app.models import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
-from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, UPDATE, clustered_key
+from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, UPDATE, clustered_key, runner_logs_key
 from app.runner import RunnerRejected, RunnerUnavailable
 from app.supervisor import start_supervisor, write_abort
 
@@ -74,12 +74,16 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
     state: Any = request.app.state
     redis: Redis = state.redis
     run = await queries.insert_run(state.pool, mint_run_id(), body)
-    # enqueue before starting the runner: if the API dies in between, what's left is a waiting job
-    # that recovery cleans up, not an EA running with logs that never expire
-    await redis.xadd(
-        PENDING_RUNS,
-        {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
-    )
+    # Enqueue before starting the runner, so a crash in between leaves a waiting job that recovery cleans up.
+    # The runner never creates its stream (it writes with NOMKSTREAM), so the stream is created here.
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.xadd(
+            PENDING_RUNS,
+            {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
+        )
+        pipe.xgroup_create(runner_logs_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(runner_logs_key(run.run_id), "created")
+        await pipe.execute()
     try:
         started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)
     except RunnerRejected as e:

@@ -111,22 +111,34 @@ async def test_a_failed_result_save_is_retried_not_lost(
     assert body is not None and gzip.decompress(body) == b'{"graph": {}}'
 
 
-# The TTL must wait for the runner too: EXPIRE deletes the key, and a later XADD from a runner
-# that is still going would recreate runner_logs with no TTL at all.
-async def test_streams_expire_only_after_the_runner_stopped(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+# The runner is asked once to stop and not waited for: once the streams expire, its next write fails (NOMKSTREAM).
+async def test_a_failed_run_is_cleaned_up_without_waiting_for_the_runner(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
     run_id = await create_run(api, stream=True)
 
     finish_job(sync_redis, run_id, phase="clustering", error="bad genome")
-    await wait_for(lambda: status_is(run_id, "failed"))
-    await anyio.sleep(3)
-
-    assert not await streams_expired(run_id)
-    assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
-    runner.state, runner.error = "cancelled", None
     await wait_for(lambda: streams_expired(run_id))
+
+    assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
     run = await queries.get_run(app.state.pool, run_id)
     assert run is not None and run.status == "failed"
     assert run.error is not None and (run.error.phase, run.error.message) == ("clustering", "bad genome")
+
+
+# A runner that missed its cancel keeps writing, so a failed run must not wait for its archive to catch up.
+async def test_a_failed_run_is_cleaned_up_while_the_runner_still_writes(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+    run_id = await create_run(api, stream=True)
+    runner.cancel = httpx.ConnectError("runner offline")
+
+    async def keep_writing() -> None:
+        while not await streams_expired(run_id):
+            await app.state.redis.xadd(f"run:{run_id}:runner_logs", {"kind": "row", "data": "{}"})
+            await anyio.sleep(0.05)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(keep_writing)
+        finish_job(sync_redis, run_id, phase="clustering", error="bad genome")
+        await wait_for(lambda: streams_expired(run_id), timeout=15)
+    assert await status_is(run_id, "failed")
 
 
 # Batch cancellation waits for the worker to release its job, even after it writes a final.
@@ -167,37 +179,24 @@ async def test_cancelling_batch_waits_for_worker_release_and_discards_its_final(
     assert f"POST /runs/{run_id}/cancel" not in runner.calls
 
 
-async def test_cancellation_survives_restart_and_retries_an_unreachable_runner(
-    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+async def test_cancellation_survives_restart_and_tries_an_unreachable_runner_once(
+    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis
 ) -> None:
     run_id = "run-20261027T000000Z-c4c4c4c4"
-    monkeypatch.setattr(supervisor, "RUNNER_MIA_SECONDS", 0)
     async with running_app():
         await queries.insert_run(app.state.pool, run_id, CreateRun.model_validate(BODY))
         sync_redis.xadd("pending_runs", {"run_id": run_id, "stream": "false", "config": "{}"})
         await queries.set_cancelling(app.state.pool, run_id)
 
-    runner.status = httpx.ConnectError("runner offline")
     runner.cancel = httpx.ConnectError("runner offline")
     async with running_app():
         with anyio.fail_after(15):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < 2:
+            while f"POST /runs/{run_id}/cancel" not in runner.calls:
                 await anyio.sleep(0.1)
         finish_job(sync_redis, run_id, phase="runner", error="run cancelled")
-        with anyio.fail_after(10):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < 3:
-                await anyio.sleep(0.1)
-        assert await status_is(run_id, "cancelling") and not await streams_expired(run_id)
-        attempts = runner.calls.count(f"POST /runs/{run_id}/cancel")
-        runner.status = None
-        runner.cancel = httpx.Response(202, json={"state": "running"})
-        with anyio.fail_after(10):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < attempts + 2:
-                await anyio.sleep(0.1)
-        assert await status_is(run_id, "cancelling")
-        runner.state = "cancelled"
         await wait_for(lambda: streams_expired(run_id))
         assert await status_is(run_id, "cancelled")
+        assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
 
 
 async def test_orphaned_saved_run_without_a_queued_job_is_cleaned_up(running_app: Callable[[], Any], runner: FakeRunner) -> None:

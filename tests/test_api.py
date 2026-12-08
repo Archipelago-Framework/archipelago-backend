@@ -53,7 +53,14 @@ async def seed_run(status: str = "queued", stream: bool = True) -> None:
 
 async def test_create_run_enqueues_the_job_before_starting_the_runner(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
     jobs_at_start: list[int] = []
-    runner.on_start = lambda: jobs_at_start.append(sync_redis.xlen("pending_runs"))
+    streams_at_start: list[tuple[int, int]] = []
+
+    def at_start() -> None:
+        jobs_at_start.append(sync_redis.xlen("pending_runs"))
+        key = f"run:{runner.started['run_id']}:runner_logs"
+        streams_at_start.append((sync_redis.xlen(key), len(sync_redis.xinfo_groups(key))))
+
+    runner.on_start = at_start
 
     r = await api.post("/runs", json=BODY)
 
@@ -62,6 +69,8 @@ async def test_create_run_enqueues_the_job_before_starting_the_runner(api: httpx
     assert run["status"] == "running"
     assert run["clustering"] == Config(lsh=True).model_dump(mode="json")
     assert jobs_at_start == [1]
+    # The runner writes with NOMKSTREAM, so its stream must already exist, empty and without the helper group.
+    assert streams_at_start == [(0, 0)]
     [(_, job)] = sync_redis.xrange("pending_runs")
     assert job[b"run_id"].decode() == run["run_id"]
     assert job[b"stream"] == b"true"
