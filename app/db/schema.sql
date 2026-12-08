@@ -21,5 +21,13 @@ CREATE TABLE IF NOT EXISTS results (
     body bytea NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS run_log_chunks (
+    run_id text NOT NULL REFERENCES runs (run_id) ON DELETE CASCADE,
+    chunk_number bigint NOT NULL,
+    last_stream_id text NOT NULL,
+    body bytea NOT NULL,
+    PRIMARY KEY (run_id, chunk_number)
+);
+
 CREATE INDEX IF NOT EXISTS runs_history_order_idx
     ON runs (created_at DESC, run_id DESC);

@@ -9,11 +9,11 @@ import httpx
 import pytest
 import redis
 
-from app import supervisor
+from app import log_archive, supervisor
 from app.db import queries
 from app.main import app
 from app.models import CreateRun
-from tests.conftest import FakeRunner
+from tests.conftest import FakeRunner, push_logs
 
 pytestmark = pytest.mark.anyio
 
@@ -48,6 +48,18 @@ async def status_is(run_id: str, status: str) -> bool:
 
 async def streams_expired(run_id: str) -> bool:
     return run_id not in await queries.list_unexpired(app.state.pool)
+
+
+async def archived_through(run_id: str, entry_id: bytes) -> bool:
+    _, last_stream_id = await queries.get_run_log_checkpoint(app.state.pool, run_id)
+    return last_stream_id == entry_id.decode()
+
+
+async def archived_entries(run_id: str) -> list[dict[str, str]]:
+    async with app.state.pool.connection() as conn:
+        cur = await conn.execute("SELECT body FROM run_log_chunks WHERE run_id = %s ORDER BY chunk_number", (run_id,))
+        chunks = await cur.fetchall()
+    return [json.loads(line) for chunk in chunks for line in gzip.decompress(chunk["body"]).splitlines()]
 
 
 def finish_job(client: redis.Redis, run_id: str, **fields: str) -> None:
@@ -348,3 +360,73 @@ async def test_api_restart_reattaches_unfinished_runs(running_app: Callable[[], 
     async with running_app():
         await wait_for(lambda: streams_expired(run_id))
         assert await status_is(run_id, "done")
+
+
+async def test_run_log_archive_resumes_from_its_checkpoint_on_restart(
+    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_archive, "READ_COUNT", 1)
+    entries = [
+        {"kind": "event", "data": {"type": "run_start"}},
+        {"kind": "row", "data": {"type": "evaluation", "fitness": 10}},
+        {"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}},
+    ]
+    async with running_app(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api") as api:
+        run_id = await create_run(api, stream=True)
+        ids = push_logs(sync_redis, run_id, entries[:2])
+        await wait_for(lambda: archived_through(run_id, ids[-1]))
+        assert await status_is(run_id, "running")
+
+    ids.extend(push_logs(sync_redis, run_id, entries[2:]))
+    runner.state = "finished"
+    finish_job(sync_redis, run_id, final="{}")
+
+    async with running_app(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api") as api:
+        await wait_for(lambda: streams_expired(run_id))
+        assert 0 < sync_redis.ttl(f"run:{run_id}:runner_logs") <= supervisor.STREAM_TTL_SECONDS
+        assert await archived_entries(run_id) == [
+            {"id": entry_id.decode(), "kind": entry["kind"], "data": json.dumps(entry["data"])} for entry_id, entry in zip(ids, entries, strict=True)
+        ]
+        assert (await api.delete(f"/runs/{run_id}")).status_code == 204
+        assert await archived_entries(run_id) == []
+
+
+async def test_run_log_archive_retries_a_failed_write_before_expiring_logs(
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_archive, "RETRY_SECONDS", 0.1)
+    writes_failed = anyio.Event()
+    allow_write = anyio.Event()
+    cleanup_waiting = anyio.Event()
+    save = queries.save_run_log_chunk
+    caught_up = log_archive.RunLogArchive.caught_up
+
+    async def flaky_save(*args: Any) -> None:
+        if not allow_write.is_set():
+            writes_failed.set()
+            raise RuntimeError("archive write failed")
+        await save(*args)
+
+    async def observe_cleanup(archive: log_archive.RunLogArchive) -> bool:
+        ready = await caught_up(archive)
+        if not ready:
+            cleanup_waiting.set()
+        return ready
+
+    monkeypatch.setattr(queries, "save_run_log_chunk", flaky_save)
+    monkeypatch.setattr(log_archive.RunLogArchive, "caught_up", observe_cleanup)
+    run_id = await create_run(api)
+    [entry_id] = push_logs(sync_redis, run_id, [{"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}}])
+    runner.state = "finished"
+    finish_job(sync_redis, run_id, final="{}")
+
+    with anyio.fail_after(10):
+        await writes_failed.wait()
+        await cleanup_waiting.wait()
+    assert await status_is(run_id, "done")
+    assert not await streams_expired(run_id)
+    assert sync_redis.ttl(f"run:{run_id}:runner_logs") == -1
+
+    allow_write.set()
+    await wait_for(lambda: streams_expired(run_id))
+    assert await archived_through(run_id, entry_id)

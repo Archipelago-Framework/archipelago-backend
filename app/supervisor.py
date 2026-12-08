@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 
 from app import runner
 from app.db import queries
+from app.log_archive import RunLogArchive
 from app.models import Phase
 from app.redis_names import ABORT, DATA, ERROR, FINAL, JOB_RUN_ID, KIND, PENDING_RUNS, PHASE, clustered_key, runner_logs_key
 from app.runner import RunnerUnavailable
@@ -69,9 +70,17 @@ async def cancel_all() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-# Looks after one run until both of its streams have a TTL: saves the result, follows the
-# runner's state, and cleans up after a failure on either side.
 async def _supervise(state: _RunState) -> None:
+    archive = RunLogArchive(state.run_id, state.pool, state.redis)
+    task = asyncio.create_task(archive.follow(), name=f"run-log-archive-{state.run_id}")
+    try:
+        await _monitor_run(state, archive)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
     errors = 0
     while True:
         try:
@@ -95,7 +104,7 @@ async def _supervise(state: _RunState) -> None:
 
             # EXPIRE deletes the key, and a later XADD recreates it with no TTL, so wait until
             # neither the runner nor the worker can write to these streams again
-            if state.runner_done and state.worker_done and not await _has_worker_job(state.redis, state.run_id):
+            if state.runner_done and state.worker_done and not await _has_worker_job(state.redis, state.run_id) and await archive.caught_up():
                 await state.redis.expire(runner_logs_key(state.run_id), STREAM_TTL_SECONDS)
                 await state.redis.expire(clustered_key(state.run_id), STREAM_TTL_SECONDS)
                 await queries.finish_cleanup(state.pool, state.run_id)
