@@ -9,11 +9,11 @@ import httpx
 import pytest
 import redis
 
-from app import supervisor
+from app import log_archive, supervisor
 from app.db import queries
 from app.main import app
 from app.models import CreateRun
-from tests.conftest import FakeRunner
+from tests.conftest import FakeRunner, push_logs
 
 pytestmark = pytest.mark.anyio
 
@@ -48,6 +48,18 @@ async def status_is(run_id: str, status: str) -> bool:
 
 async def streams_expired(run_id: str) -> bool:
     return run_id not in await queries.list_unexpired(app.state.pool)
+
+
+async def archived_through(run_id: str, entry_id: bytes) -> bool:
+    _, last_stream_id = await queries.get_run_log_checkpoint(app.state.pool, run_id)
+    return last_stream_id == entry_id.decode()
+
+
+async def archived_entries(run_id: str) -> list[dict[str, str]]:
+    async with app.state.pool.connection() as conn:
+        cur = await conn.execute("SELECT body FROM run_log_chunks WHERE run_id = %s ORDER BY chunk_number", (run_id,))
+        chunks = await cur.fetchall()
+    return [json.loads(line) for chunk in chunks for line in gzip.decompress(chunk["body"]).splitlines()]
 
 
 def finish_job(client: redis.Redis, run_id: str, **fields: str) -> None:
@@ -99,22 +111,34 @@ async def test_a_failed_result_save_is_retried_not_lost(
     assert body is not None and gzip.decompress(body) == b'{"graph": {}}'
 
 
-# The TTL must wait for the runner too: EXPIRE deletes the key, and a later XADD from a runner
-# that is still going would recreate runner_logs with no TTL at all.
-async def test_streams_expire_only_after_the_runner_stopped(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+# The runner is asked once to stop and not waited for: once the streams expire, its next write fails (NOMKSTREAM).
+async def test_a_failed_run_is_cleaned_up_without_waiting_for_the_runner(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
     run_id = await create_run(api, stream=True)
 
     finish_job(sync_redis, run_id, phase="clustering", error="bad genome")
-    await wait_for(lambda: status_is(run_id, "failed"))
-    await anyio.sleep(3)
-
-    assert not await streams_expired(run_id)
-    assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
-    runner.state, runner.error = "cancelled", None
     await wait_for(lambda: streams_expired(run_id))
+
+    assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
     run = await queries.get_run(app.state.pool, run_id)
     assert run is not None and run.status == "failed"
     assert run.error is not None and (run.error.phase, run.error.message) == ("clustering", "bad genome")
+
+
+# A runner that missed its cancel keeps writing, so a failed run must not wait for its archive to catch up.
+async def test_a_failed_run_is_cleaned_up_while_the_runner_still_writes(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+    run_id = await create_run(api, stream=True)
+    runner.cancel = httpx.ConnectError("runner offline")
+
+    async def keep_writing() -> None:
+        while not await streams_expired(run_id):
+            await app.state.redis.xadd(f"run:{run_id}:runner_logs", {"kind": "row", "data": "{}"})
+            await anyio.sleep(0.05)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(keep_writing)
+        finish_job(sync_redis, run_id, phase="clustering", error="bad genome")
+        await wait_for(lambda: streams_expired(run_id), timeout=15)
+    assert await status_is(run_id, "failed")
 
 
 # Batch cancellation waits for the worker to release its job, even after it writes a final.
@@ -155,37 +179,24 @@ async def test_cancelling_batch_waits_for_worker_release_and_discards_its_final(
     assert f"POST /runs/{run_id}/cancel" not in runner.calls
 
 
-async def test_cancellation_survives_restart_and_retries_an_unreachable_runner(
-    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+async def test_cancellation_survives_restart_and_tries_an_unreachable_runner_once(
+    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis
 ) -> None:
     run_id = "run-20261027T000000Z-c4c4c4c4"
-    monkeypatch.setattr(supervisor, "RUNNER_MIA_SECONDS", 0)
     async with running_app():
         await queries.insert_run(app.state.pool, run_id, CreateRun.model_validate(BODY))
         sync_redis.xadd("pending_runs", {"run_id": run_id, "stream": "false", "config": "{}"})
         await queries.set_cancelling(app.state.pool, run_id)
 
-    runner.status = httpx.ConnectError("runner offline")
     runner.cancel = httpx.ConnectError("runner offline")
     async with running_app():
         with anyio.fail_after(15):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < 2:
+            while f"POST /runs/{run_id}/cancel" not in runner.calls:
                 await anyio.sleep(0.1)
         finish_job(sync_redis, run_id, phase="runner", error="run cancelled")
-        with anyio.fail_after(10):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < 3:
-                await anyio.sleep(0.1)
-        assert await status_is(run_id, "cancelling") and not await streams_expired(run_id)
-        attempts = runner.calls.count(f"POST /runs/{run_id}/cancel")
-        runner.status = None
-        runner.cancel = httpx.Response(202, json={"state": "running"})
-        with anyio.fail_after(10):
-            while runner.calls.count(f"POST /runs/{run_id}/cancel") < attempts + 2:
-                await anyio.sleep(0.1)
-        assert await status_is(run_id, "cancelling")
-        runner.state = "cancelled"
         await wait_for(lambda: streams_expired(run_id))
         assert await status_is(run_id, "cancelled")
+        assert runner.calls.count(f"POST /runs/{run_id}/cancel") == 1
 
 
 async def test_orphaned_saved_run_without_a_queued_job_is_cleaned_up(running_app: Callable[[], Any], runner: FakeRunner) -> None:
@@ -348,3 +359,73 @@ async def test_api_restart_reattaches_unfinished_runs(running_app: Callable[[], 
     async with running_app():
         await wait_for(lambda: streams_expired(run_id))
         assert await status_is(run_id, "done")
+
+
+async def test_run_log_archive_resumes_from_its_checkpoint_on_restart(
+    running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_archive, "READ_COUNT", 1)
+    entries = [
+        {"kind": "event", "data": {"type": "run_start"}},
+        {"kind": "row", "data": {"type": "evaluation", "fitness": 10}},
+        {"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}},
+    ]
+    async with running_app(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api") as api:
+        run_id = await create_run(api, stream=True)
+        ids = push_logs(sync_redis, run_id, entries[:2])
+        await wait_for(lambda: archived_through(run_id, ids[-1]))
+        assert await status_is(run_id, "running")
+
+    ids.extend(push_logs(sync_redis, run_id, entries[2:]))
+    runner.state = "finished"
+    finish_job(sync_redis, run_id, final="{}")
+
+    async with running_app(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://api") as api:
+        await wait_for(lambda: streams_expired(run_id))
+        assert 0 < sync_redis.ttl(f"run:{run_id}:runner_logs") <= supervisor.STREAM_TTL_SECONDS
+        assert await archived_entries(run_id) == [
+            {"id": entry_id.decode(), "kind": entry["kind"], "data": json.dumps(entry["data"])} for entry_id, entry in zip(ids, entries, strict=True)
+        ]
+        assert (await api.delete(f"/runs/{run_id}")).status_code == 204
+        assert await archived_entries(run_id) == []
+
+
+async def test_run_log_archive_retries_a_failed_write_before_expiring_logs(
+    api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(log_archive, "RETRY_SECONDS", 0.1)
+    writes_failed = anyio.Event()
+    allow_write = anyio.Event()
+    cleanup_waiting = anyio.Event()
+    save = queries.save_run_log_chunk
+    caught_up = log_archive.RunLogArchive.caught_up
+
+    async def flaky_save(*args: Any) -> None:
+        if not allow_write.is_set():
+            writes_failed.set()
+            raise RuntimeError("archive write failed")
+        await save(*args)
+
+    async def observe_cleanup(archive: log_archive.RunLogArchive) -> bool:
+        ready = await caught_up(archive)
+        if not ready:
+            cleanup_waiting.set()
+        return ready
+
+    monkeypatch.setattr(queries, "save_run_log_chunk", flaky_save)
+    monkeypatch.setattr(log_archive.RunLogArchive, "caught_up", observe_cleanup)
+    run_id = await create_run(api)
+    [entry_id] = push_logs(sync_redis, run_id, [{"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}}])
+    runner.state = "finished"
+    finish_job(sync_redis, run_id, final="{}")
+
+    with anyio.fail_after(10):
+        await writes_failed.wait()
+        await cleanup_waiting.wait()
+    assert await status_is(run_id, "done")
+    assert not await streams_expired(run_id)
+    assert sync_redis.ttl(f"run:{run_id}:runner_logs") == -1
+
+    allow_write.set()
+    await wait_for(lambda: streams_expired(run_id))
+    assert await archived_through(run_id, entry_id)
