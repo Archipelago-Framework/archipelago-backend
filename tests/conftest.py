@@ -193,6 +193,5 @@ def push_logs(client: redis.Redis, run_id: str, entries: list[dict[str, Any]]) -
 
 def without_elapsed(result_json: str | bytes) -> dict[str, Any]:
     result = json.loads(result_json)
-    result["clustering"].pop("elapsed_seconds")
-    result["explainability"]["attractors"].pop("elapsed_seconds", None)
+    result["search"]["pipeline"].pop("elapsed_seconds")
     return result

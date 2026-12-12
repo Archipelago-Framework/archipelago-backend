@@ -45,9 +45,9 @@ def test_batch_job_result_equals_the_module(sync_redis: redis.Redis, log_entries
 
     [only] = clustered(sync_redis)
     result = without_elapsed(only[b"final"])
-    attractors = result["explainability"]["attractors"]
+    attractors = result["analyses"]["attractors"]
     assert attractors["status"] == "ready"
-    assert attractors["episodes"] and attractors["nodes"] and attractors["transitions"] and attractors["edges"]
+    assert attractors["episodes"] and attractors["nodes"] and attractors["edges"]
     assert result == without_elapsed(cluster_run(*split_logs(log_entries), CONFIG).model_dump_json())
 
 
@@ -95,7 +95,7 @@ def test_streamed_job_recovers_from_its_last_update(
     result = without_elapsed(entries[-1][b"final"])
     assert result == without_elapsed(reference.finish().model_dump_json())
     batch = without_elapsed(cluster_run(*split_logs(log_entries), CONFIG).model_dump_json())
-    assert result["explainability"]["attractors"] == batch["explainability"]["attractors"]
+    assert result["analyses"]["attractors"] == batch["analyses"]["attractors"]
 
 
 def test_backlog_longer_than_one_read_is_processed_fully_and_in_order(

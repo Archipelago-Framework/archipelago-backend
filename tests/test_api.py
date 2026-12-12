@@ -8,7 +8,7 @@ import httpx
 import psycopg
 import pytest
 import redis
-from archipelago import AttractorAnalysis, Config, Result
+from archipelago import Attractors, Config, Result
 
 from app import runner as runner_client
 from app.db import queries
@@ -371,8 +371,8 @@ async def test_attractors_reach_sse_and_the_stored_result(
 
     [(final_id, fields)] = sync_redis.xrevrange(clustered_key(run_id), count=1)
     final = fields[FINAL]
-    attractors = Result.model_validate_json(final).explainability.attractors
-    assert isinstance(attractors, AttractorAnalysis)
+    attractors = Result.model_validate_json(final).analyses.attractors
+    assert isinstance(attractors, Attractors)
     assert attractors.settings.min_stall_evaluations == 12
     assert attractors.episodes and attractors.edges
 
