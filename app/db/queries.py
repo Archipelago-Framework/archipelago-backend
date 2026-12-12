@@ -142,6 +142,24 @@ async def save_result(pool: AsyncConnectionPool, run_id: str, body: bytes) -> No
         await conn.execute("INSERT INTO results (run_id, body) VALUES (%s, %s)", (run_id, body))
 
 
+async def get_run_log_checkpoint(pool: AsyncConnectionPool, run_id: str) -> tuple[int, str]:
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT chunk_number, last_stream_id FROM run_log_chunks WHERE run_id = %s ORDER BY chunk_number DESC LIMIT 1",
+            (run_id,),
+        )
+        row = await cur.fetchone()
+    return (row["chunk_number"], row["last_stream_id"]) if row else (0, "0-0")
+
+
+async def save_run_log_chunk(pool: AsyncConnectionPool, run_id: str, chunk_number: int, last_stream_id: str, body: bytes) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO run_log_chunks (run_id, chunk_number, last_stream_id, body) VALUES (%s, %s, %s, %s)",
+            (run_id, chunk_number, last_stream_id, body),
+        )
+
+
 async def finish_cleanup(pool: AsyncConnectionPool, run_id: str) -> None:
     async with pool.connection() as conn:
         await conn.execute(

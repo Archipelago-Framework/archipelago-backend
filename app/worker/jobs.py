@@ -8,7 +8,6 @@ from typing import Any
 import redis
 from archipelago import ClusteringError, ClusterStream, Config, cluster_run
 
-from app.models import RunClusteringConfig
 from app.redis_names import ABORT, COVERS, DATA, ERROR, EVENT, FINAL, KIND, PHASE, ROW, UPDATE, clustered_key, runner_logs_key
 
 UPDATE_INTERVAL_SECONDS = 1
@@ -86,7 +85,7 @@ def write_error(r: redis.Redis, run_id: str, phase: str, message: str) -> None:
 
 
 def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> None:
-    config = RunClusteringConfig.model_validate_json(config_json)
+    config = Config.model_validate_json(config_json)
     last = r.xrevrange(clustered_key(run_id), count=1)
     # a final or error entry means an earlier delivery already finished this job
     if last and (FINAL in last[0][1] or ERROR in last[0][1]):

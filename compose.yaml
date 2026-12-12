@@ -52,7 +52,7 @@ services:
     environment:
       PORT: 4983
       STORE_PATH: /app
-      MASTERPASS: ${DRIZZLE_MASTERPASS:-}
+      MASTERPASS: archipelago
     volumes: [drizzle:/app]
     ports: ["127.0.0.1:4983:4983"]
   redisinsight:

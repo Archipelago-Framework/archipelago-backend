@@ -9,7 +9,7 @@ from archipelago import ClusterStream, Config, cluster_run
 
 from app.worker import __main__ as worker_main
 from app.worker import jobs
-from tests.conftest import SYNTHETIC_RUN_ID, push_logs, split_logs, without_elapsed
+from tests.conftest import SYNTHETIC_RUN_ID, push_logs, without_elapsed
 
 CONFIG = Config(lsh=True, birch=True, denstream=True, attractors={"min_stall_evaluations": 12})
 CLUSTERED = f"run:{SYNTHETIC_RUN_ID}:clustered"
@@ -19,6 +19,10 @@ CLUSTERED = f"run:{SYNTHETIC_RUN_ID}:clustered"
 @pytest.fixture(autouse=True)
 def short_warm_up(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("archipelago.stream.WARMUP_ROWS", 50)
+
+
+def split_logs(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return [e["data"] for e in entries if e["kind"] == "row"], [e["data"] for e in entries if e["kind"] == "event"]
 
 
 def stream_id(entry_id: bytes) -> tuple[int, int]:
@@ -34,18 +38,16 @@ def entry(kind: str, data: dict[str, Any], entry_id: str) -> tuple[bytes, dict[b
     return entry_id.encode(), {b"kind": kind.encode(), b"data": json.dumps(data).encode()}
 
 
-def test_batch_job_enables_attractors_for_legacy_config(sync_redis: redis.Redis, log_entries: list[dict[str, Any]]) -> None:
+def test_batch_job_result_equals_the_module(sync_redis: redis.Redis, log_entries: list[dict[str, Any]]) -> None:
     push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
-    config = CONFIG.model_dump()
-    config["attractors"]["enabled"] = False
 
-    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, json.dumps(config).encode())
+    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
 
     [only] = clustered(sync_redis)
     result = without_elapsed(only[b"final"])
-    attractors = result["explainability"]["attractors"]
+    attractors = result["analyses"]["attractors"]
     assert attractors["status"] == "ready"
-    assert attractors["episodes"] and attractors["nodes"] and attractors["transitions"] and attractors["edges"]
+    assert attractors["episodes"] and attractors["nodes"] and attractors["edges"]
     assert result == without_elapsed(cluster_run(*split_logs(log_entries), CONFIG).model_dump_json())
 
 
@@ -93,7 +95,7 @@ def test_streamed_job_recovers_from_its_last_update(
     result = without_elapsed(entries[-1][b"final"])
     assert result == without_elapsed(reference.finish().model_dump_json())
     batch = without_elapsed(cluster_run(*split_logs(log_entries), CONFIG).model_dump_json())
-    assert result["explainability"]["attractors"] == batch["explainability"]["attractors"]
+    assert result["analyses"]["attractors"] == batch["analyses"]["attractors"]
 
 
 def test_backlog_longer_than_one_read_is_processed_fully_and_in_order(
