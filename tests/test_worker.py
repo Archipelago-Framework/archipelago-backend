@@ -127,13 +127,17 @@ def test_finished_job_is_not_redone(sync_redis: redis.Redis, log_entries: list[d
     [
         (entry("abort", {"error": "runner unreachable"}, "3-0"), "runner unreachable", False),
         (entry("event", {"type": "run_end", "termination_reason": "error", "error": "island 3 crashed"}, "3-0"), "island 3 crashed", False),
-        (entry("event", {"type": "run_end", "termination_reason": "error"}, "3-0"), "runner failed", False),
+        (
+            entry("event", {"type": "run_end", "termination_reason": "error"}, "3-0"),
+            "Runner reported the run as failed without an error message.",
+            False,
+        ),
         (
             entry("event", {"type": "run_end", "termination_reason": "time_limit", "error": "time limit of 3600 s"}, "3-0"),
             "time limit of 3600 s",
             False,
         ),
-        (entry("event", {"type": "run_end", "termination_reason": "aborted"}, "3-0"), "run cancelled", False),
+        (entry("event", {"type": "run_end", "termination_reason": "aborted"}, "3-0"), "Run cancelled.", False),
         (entry("event", {"type": "run_end", "termination_reason": "completed"}, "3-0"), None, True),
     ],
 )
@@ -163,7 +167,7 @@ def test_job_fails_when_logs_stop(sync_redis: redis.Redis, log_entries: list[dic
 
     jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
 
-    assert clustered(sync_redis) == [{b"phase": b"runner", b"error": b"no logs for 1 s"}]
+    assert clustered(sync_redis) == [{b"phase": b"runner", b"error": b"The runner stopped sending updates, so the run was stopped."}]
 
 
 def test_clustering_error_is_reported_not_raised(sync_redis: redis.Redis, log_entries: list[dict[str, Any]]) -> None:
@@ -228,7 +232,7 @@ def test_job_over_the_delivery_limit_gives_up(sync_redis: redis.Redis, monkeypat
 
     worker_main.process_next(sync_redis, "w2")
 
-    assert clustered(sync_redis) == [{b"phase": b"internal", b"error": b"failed after 3 attempts"}]
+    assert clustered(sync_redis) == [{b"phase": b"internal", b"error": b"The run kept failing on the workers, so it was stopped."}]
     assert sync_redis.xlen("pending_runs") == 0
     assert sync_redis.xpending("pending_runs", "workers")["pending"] == 0
 

@@ -43,7 +43,7 @@ def process_next(r: redis.Redis, name: str) -> None:
         # XAUTOCLAIM counts as a delivery, so a job re-claimed once is at 2
         deliveries = r.xpending_range(PENDING_RUNS, GROUP, job_id, job_id, 1)[0]["times_delivered"]
         if deliveries > MAX_DELIVERIES:
-            write_error(r, run_id, "internal", f"failed after {MAX_DELIVERIES} attempts")
+            write_error(r, run_id, "internal", "The run kept failing on the workers, so it was stopped.")
         else:
             log.info("run %s: starting (delivery %d)", run_id, deliveries)
             threading.Thread(target=heartbeat, args=(r, name, job_id, stop), daemon=True).start()

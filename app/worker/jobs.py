@@ -46,9 +46,11 @@ def split(entries: list[Entry]) -> Chunk:
             if data.get("type") == "run_end":
                 reason = data.get("termination_reason")
                 if reason == "aborted":
-                    chunk.failure = "run cancelled"
-                elif reason in ("error", "time_limit"):
-                    chunk.failure = data.get("error") or "runner failed"
+                    chunk.failure = "Run cancelled."
+                elif reason == "time_limit":
+                    chunk.failure = data.get("error") or "The run hit the runner's time limit."
+                elif reason == "error":
+                    chunk.failure = data.get("error") or "Runner reported the run as failed without an error message."
                 else:
                     chunk.ended = True
                 break
@@ -66,7 +68,7 @@ def chunks(r: redis.Redis, run_id: str, after: bytes, last_entry: float | None) 
         response = r.xread({runner_logs_key(run_id): after}, count=READ_COUNT, block=1000)  # ms
         if not response:
             if last_entry is not None and time.monotonic() - last_entry > IDLE_TIMEOUT_SECONDS:
-                raise RunnerFailed(f"no logs for {IDLE_TIMEOUT_SECONDS} s")
+                raise RunnerFailed("The runner stopped sending updates, so the run was stopped.")
             continue
         last_entry = time.monotonic()
         chunk = split(response[0][1])

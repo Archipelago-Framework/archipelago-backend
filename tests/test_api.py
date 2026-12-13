@@ -142,11 +142,11 @@ async def test_rename_and_delete_of_a_missing_run_return_not_found(api: httpx.As
 @pytest.mark.parametrize(
     ("status", "detail"),
     [
-        ("queued", "cancel the run before deleting it"),
-        ("running", "cancel the run before deleting it"),
-        ("clustering", "cancel the run before deleting it"),
-        ("cancelling", "run is still cancelling"),
-        ("failed", "run cleanup is still in progress"),
+        ("queued", "Cancel the run before deleting it."),
+        ("running", "Cancel the run before deleting it."),
+        ("clustering", "Cancel the run before deleting it."),
+        ("cancelling", "This run is still cancelling. Try again in a moment."),
+        ("failed", "This run is still being cleaned up. Try again in a moment."),
     ],
 )
 async def test_delete_refuses_a_run_until_it_is_finished_and_cleaned_up(api: httpx.AsyncClient, runner: FakeRunner, status: str, detail: str) -> None:
@@ -327,19 +327,17 @@ async def test_malformed_and_unknown_runs_are_404(api: httpx.AsyncClient, path: 
     r = await api.get(path)
 
     assert r.status_code == 404
-    assert r.json() == {"detail": "run not found"}
+    assert r.json() == {"detail": "This run doesn't exist."}
 
 
-@pytest.mark.parametrize(
-    ("status", "detail"), [("running", "no result: run is running"), ("failed", "no result: run failed"), ("cancelled", "no result: run cancelled")]
-)
-async def test_result_is_404_until_the_run_is_done(api: httpx.AsyncClient, status: str, detail: str) -> None:
+@pytest.mark.parametrize("status", ["running", "failed", "cancelled"])
+async def test_result_is_404_until_the_run_is_done(api: httpx.AsyncClient, status: str) -> None:
     await seed_run(status)
 
     r = await api.get(f"/runs/{RUN_ID}/result")
 
     assert r.status_code == 404
-    assert r.json() == {"detail": detail}
+    assert r.json() == {"detail": "This run has no result yet."}
 
 
 @pytest.mark.parametrize(("accept", "encoding"), [("gzip", "gzip"), ("identity", None)])
@@ -439,7 +437,7 @@ async def test_cancel_of_a_malformed_or_unknown_run_is_404(api: httpx.AsyncClien
     r = await api.post(path)
 
     assert r.status_code == 404
-    assert r.json() == {"detail": "run not found"}
+    assert r.json() == {"detail": "This run doesn't exist."}
     assert runner.calls == []
 
 

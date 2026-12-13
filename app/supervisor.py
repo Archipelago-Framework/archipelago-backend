@@ -95,7 +95,7 @@ async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
             if run.status == "done":
                 state.worker_done = True
             if run.status in ("failed", "cancelling"):
-                await _request_run_shutdown(state, run.error.message if run.error else "run cancelled")
+                await _request_run_shutdown(state, run.error.message if run.error else "Run cancelled.")
 
             # Only a done run's logs are kept whole, since a runner that missed its cancel may never stop writing.
             if state.worker_done and not await _has_worker_job(state.redis, state.run_id) and (run.status != "done" or await archive.caught_up()):
@@ -106,13 +106,13 @@ async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
             errors = 0
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception:
             # a short Redis or Postgres outage only fails the run if it outlasts a few retries
             errors += 1
             logger.exception("supervisor of %s hit an error (%d in a row)", state.run_id, errors)
             if errors >= MAX_ERRORS:
                 try:
-                    await queries.set_failed(state.pool, state.run_id, "internal", f"{type(e).__name__}: {e}")
+                    await queries.set_failed(state.pool, state.run_id, "internal", "Run tracking stopped after repeated database or Redis errors.")
                 except Exception:
                     logger.exception("marking %s failed raised too", state.run_id)
             await asyncio.sleep(ERROR_RETRY_SECONDS)
@@ -143,9 +143,9 @@ async def _poll_runner(state: _RunState) -> None:
         polled = await runner.status(state.client, state.run_id)
     except RunnerUnavailable as e:
         state.first_failed_poll = state.first_failed_poll or now
-        logger.warning("polling the runner for %s failed: %s", state.run_id, e)
+        logger.warning("polling the runner for %s failed: %s", state.run_id, e.detail)
         if now - state.first_failed_poll >= RUNNER_MIA_SECONDS:
-            await queries.set_failed(state.pool, state.run_id, "runner", "runner unreachable")
+            await queries.set_failed(state.pool, state.run_id, "runner", "Runner unreachable: status checks kept failing.")
             state.runner_done = True
         return
 
@@ -159,13 +159,13 @@ async def _poll_runner(state: _RunState) -> None:
             await queries.advance_status(state.pool, state.run_id, "clustering")
     elif polled.state == "failed":
         state.runner_done = True
-        await queries.set_failed(state.pool, state.run_id, "runner", polled.error or "runner failed")
+        await queries.set_failed(state.pool, state.run_id, "runner", polled.error or "Runner reported the run as failed without an error message.")
     elif polled.state == "cancelled":
         state.runner_done = True
         await queries.set_cancelling(state.pool, state.run_id)
     elif polled.state == "unknown":
         state.runner_done = True
-        await queries.set_failed(state.pool, state.run_id, "runner", "runner has no record of this run")
+        await queries.set_failed(state.pool, state.run_id, "runner", "Runner has no record of this run, most likely because it restarted.")
 
 
 # The worker is told through an abort entry and answers with an error entry; cleanup waits for it.
@@ -181,7 +181,7 @@ async def _request_run_shutdown(state: _RunState, message: str) -> None:
         try:
             await runner.cancel(state.client, state.run_id)
         except RunnerUnavailable as e:
-            logger.warning("cancel of %s failed: %s", state.run_id, e)
+            logger.warning("cancel of %s failed: %s", state.run_id, e.detail)
 
 
 async def _has_worker_job(redis: Redis, run_id: str) -> bool:

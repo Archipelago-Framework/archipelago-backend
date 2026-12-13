@@ -294,7 +294,10 @@ async def test_runner_failure_aborts_the_job_with_its_reason(api: httpx.AsyncCli
 
 @pytest.mark.parametrize(
     ("status", "message"),
-    [(httpx.Response(404), "runner has no record of this run"), (httpx.ConnectError("refused"), "runner unreachable")],
+    [
+        (httpx.Response(404), "Runner has no record of this run, most likely because it restarted."),
+        (httpx.ConnectError("refused"), "Runner unreachable: status checks kept failing."),
+    ],
 )
 async def test_vanished_or_unreachable_runner_fails_the_run(
     api: httpx.AsyncClient, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch, status: httpx.Response | Exception, message: str

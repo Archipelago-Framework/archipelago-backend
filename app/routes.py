@@ -53,7 +53,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
             raise ValueError
         return created_at, value["run_id"]
     except (ValueError, TypeError, KeyError, binascii.Error, json.JSONDecodeError) as e:
-        raise HTTPException(422, "invalid cursor") from e
+        raise HTTPException(422, "This page link is invalid.") from e
 
 
 # Uses Timestamp and Tie-breaker (run_id) for cursor
@@ -127,7 +127,7 @@ async def list_runs(
 async def get_run(run_id: str, request: Request) -> RunStatus:
     run = await queries.get_run(request.app.state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     return run
 
 
@@ -135,7 +135,7 @@ async def get_run(run_id: str, request: Request) -> RunStatus:
 async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatus:
     run = await queries.rename_run(request.app.state.pool, run_id, body.run_name) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     return run
 
 
@@ -150,10 +150,12 @@ async def delete_run(run_id: str, request: Request) -> Response:
         return Response(status_code=204)
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status in FINISHED_STATUSES:
-        raise HTTPException(409, "run cleanup is still in progress")
-    raise HTTPException(409, "run is still cancelling" if run.status == "cancelling" else "cancel the run before deleting it")
+        raise HTTPException(409, "This run is still being cleaned up. Try again in a moment.")
+    raise HTTPException(
+        409, "This run is still cancelling. Try again in a moment." if run.status == "cancelling" else "Cancel the run before deleting it."
+    )
 
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})
@@ -161,7 +163,7 @@ async def cancel_run(run_id: str, request: Request, response: Response) -> RunSt
     state: Any = request.app.state
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status in FINISHED_STATUSES:
         return run
     if run.status != "cancelling":
@@ -178,7 +180,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     redis: Redis = state.redis
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     last_event_id = request.headers.get("last-event-id", "")
     key = clustered_key(run_id)
 
@@ -264,10 +266,10 @@ async def run_result(run_id: str, request: Request) -> Response:
     state: Any = request.app.state
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     body = await queries.get_result_body(state.pool, run_id)
     if body is None:
-        raise HTTPException(404, f"no result: run {run.status}" if run.status in ("failed", "cancelled") else f"no result: run is {run.status}")
+        raise HTTPException(404, "This run has no result yet.")
     headers = {"Vary": "Accept-Encoding"}
     if "gzip" in request.headers.get("accept-encoding", ""):
         return Response(body, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"})
