@@ -16,6 +16,8 @@ from tests.conftest import SYNTHETIC_RUN_ID, push_logs, without_elapsed
 
 CONFIG = Config(lsh=True, birch=True, denstream=True, attractors={"min_stall_evaluations": 12})
 CLUSTERED = f"run:{SYNTHETIC_RUN_ID}:clustered"
+CLUSTERING = {b"status": b"clustering"}
+ANALYSING = {b"status": b"analysing"}
 URL = os.environ["ARCHIPELAGO_REDIS_URL"]
 
 
@@ -54,8 +56,9 @@ def test_batch_job_result_equals_the_module(sync_redis: redis.Redis, log_entries
 
     jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
 
-    [only] = clustered(sync_redis)
-    result = without_elapsed(only[b"final"])
+    [clustering, analysing, final] = clustered(sync_redis)
+    assert (clustering, analysing) == (CLUSTERING, ANALYSING)
+    result = without_elapsed(final[b"final"])
     attractors = result["analyses"]["attractors"]
     assert attractors["status"] == "ready"
     assert attractors["episodes"] and attractors["nodes"] and attractors["edges"]
@@ -75,8 +78,10 @@ def test_streamed_backlog_matches_the_module_without_sleeping(
     jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, True, CONFIG.model_dump_json().encode())
 
     entries = clustered(sync_redis)
-    assert len(entries) > 2 and sleeps == []
-    assert all(b"update" in e and b"covers" in e for e in entries[:-1])
+    assert len(entries) > 4 and sleeps == []
+    # clustering comes as the update covering run_end is made, analysing once finish() has clustered the rest
+    assert entries[-4] == CLUSTERING and entries[-2] == ANALYSING
+    assert all(b"update" in e and b"covers" in e for e in entries[:-4] + [entries[-3]])
     assert without_elapsed(entries[-1][b"final"]) == without_elapsed(reference.finish().model_dump_json())
 
 
@@ -100,7 +105,8 @@ def test_streamed_job_recovers_from_its_last_update(
 
     entries = clustered(sync_redis)
     assert entries[0] == {b"covers": covered, b"update": b"{}"}
-    new_covers = [stream_id(e[b"covers"]) for e in entries[1:-1]]
+    assert [e for e in entries if b"status" in e] == [CLUSTERING, ANALYSING]
+    new_covers = [stream_id(e[b"covers"]) for e in entries[1:-1] if b"covers" in e]
     assert new_covers and new_covers[0] > stream_id(covered) and new_covers == sorted(set(new_covers))
     assert new_covers[-1] == stream_id(ids[-1])
     result = without_elapsed(entries[-1][b"final"])
@@ -187,8 +193,8 @@ def test_clustering_error_is_reported_not_raised(sync_redis: redis.Redis, log_en
 
     jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
 
-    [error] = clustered(sync_redis)
-    assert error[b"phase"] == b"clustering"
+    [clustering, error] = clustered(sync_redis)
+    assert clustering == CLUSTERING and error[b"phase"] == b"clustering"
 
 
 def test_stale_job_does_no_work(sync_redis: redis.Redis, log_entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -257,8 +263,12 @@ def hold_the_gil(url: str, *args: Any) -> None:
     ctypes.PyDLL(None).sleep(3)
 
 
-def finish_slowly(*args: Any) -> None:
-    jobs.ClusterStream.finish = lambda self: time.sleep(60)
+def analyse_slowly(*args: Any) -> None:
+    def finish(self: Any, on_analysing: Any) -> None:
+        on_analysing()
+        time.sleep(60)
+
+    jobs.ClusterStream.finish = finish
     jobs.run_child(*args)
 
 
@@ -339,20 +349,20 @@ def test_job_holding_the_gil_is_not_claimed_by_another_worker(sync_redis: redis.
 
 def test_abort_stops_a_job_inside_finish(sync_redis: redis.Redis, log_entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(worker_main, "ABORT_POLL_SECONDS", 0.05)
-    monkeypatch.setattr(worker_main, "run_child", finish_slowly)
+    monkeypatch.setattr(worker_main, "run_child", analyse_slowly)
     push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
     enqueue(sync_redis, stream=True)
 
     worker = start_worker(sync_redis)
-    wait_for(lambda: clustered(sync_redis))
+    wait_for(lambda: ANALYSING in clustered(sync_redis))
     abort(sync_redis)
     cancelled_at = time.monotonic()
     worker.join(10)
 
     assert not worker.is_alive() and time.monotonic() - cancelled_at < 2
     entries = clustered(sync_redis)
-    assert entries[-1] == {b"phase": b"runner", b"error": b"Run cancelled."}
-    assert all(b"update" in e for e in entries[:-1])
+    assert entries[-2:] == [ANALYSING, {b"phase": b"runner", b"error": b"Run cancelled."}]
+    assert not any(b"final" in e for e in entries)
     assert sync_redis.xlen("pending_runs") == 0
 
 

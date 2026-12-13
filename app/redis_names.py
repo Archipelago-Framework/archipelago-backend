@@ -13,9 +13,13 @@ ROW = b"row"
 EVENT = b"event"
 ABORT = b"abort"
 
-# clustered entry fields: COVERS + UPDATE, FINAL, or PHASE + ERROR
+# clustered entry fields: COVERS + UPDATE, STATUS, FINAL, or PHASE + ERROR
 COVERS = b"covers"
 UPDATE = b"update"
+# the worker's own steps once the runner has ended: CLUSTERING, then ANALYSING
+STATUS = b"status"
+CLUSTERING = b"clustering"
+ANALYSING = b"analysing"
 FINAL = b"final"
 PHASE = b"phase"
 ERROR = b"error"

@@ -9,7 +9,23 @@ from typing import Any
 import redis
 from archipelago import ClusteringError, ClusterStream, Config, cluster_run
 
-from app.redis_names import ABORT, COVERS, DATA, ERROR, EVENT, FINAL, KIND, PHASE, ROW, UPDATE, clustered_key, runner_logs_key
+from app.redis_names import (
+    ABORT,
+    ANALYSING,
+    CLUSTERING,
+    COVERS,
+    DATA,
+    ERROR,
+    EVENT,
+    FINAL,
+    KIND,
+    PHASE,
+    ROW,
+    STATUS,
+    UPDATE,
+    clustered_key,
+    runner_logs_key,
+)
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 UPDATE_INTERVAL_SECONDS = 1
@@ -143,6 +159,8 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
 
     if not ended:
         for chunk in chunks(r, run_id, after, last_entry):
+            if chunk.ended:
+                write(r, run_id, {STATUS: CLUSTERING})
             tick = time.monotonic()
             update = cs.cluster(chunk.rows, chunk.events)
             if not write(r, run_id, {COVERS: chunk.last_id, UPDATE: update.model_dump_json()}):
@@ -152,7 +170,7 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
             if not (chunk.ended or chunk.full):
                 time.sleep(max(0.0, tick + UPDATE_INTERVAL_SECONDS - time.monotonic()))
 
-    write(r, run_id, {FINAL: cs.finish().model_dump_json()})
+    write(r, run_id, {FINAL: cs.finish(on_analysing=lambda: write(r, run_id, {STATUS: ANALYSING})).model_dump_json()})
 
 
 def run_batch(r: redis.Redis, run_id: str, config: Config) -> None:
@@ -161,4 +179,5 @@ def run_batch(r: redis.Redis, run_id: str, config: Config) -> None:
     for chunk in chunks(r, run_id, b"0-0", None):
         rows += chunk.rows
         events += chunk.events
-    write(r, run_id, {FINAL: cluster_run(rows, events, config).model_dump_json()})
+    write(r, run_id, {STATUS: CLUSTERING})
+    write(r, run_id, {FINAL: cluster_run(rows, events, config, on_analysing=lambda: write(r, run_id, {STATUS: ANALYSING})).model_dump_json()})

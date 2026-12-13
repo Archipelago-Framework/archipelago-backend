@@ -2,7 +2,7 @@ import asyncio
 import gzip
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -390,6 +390,8 @@ async def test_attractors_reach_sse_and_the_stored_result(
 
     run = (await api.get(path)).json()
     assert run["status"] == "done" and run["error"] is None
+    steps = [datetime.fromisoformat(run[key]) for key in ("search_started_at", "clustering_started_at", "analysis_started_at", "run_ended_at")]
+    assert steps == sorted(steps)
 
 
 async def test_events_replay_the_clustered_stream_and_close_after_final(api: httpx.AsyncClient, sync_redis: redis.Redis) -> None:
@@ -546,27 +548,33 @@ async def test_statuses_only_move_forward(api: httpx.AsyncClient) -> None:
 async def test_records_when_a_run_starts_and_finishes(api: httpx.AsyncClient) -> None:
     await seed_run()
     queued = (await api.get(f"/runs/{RUN_ID}")).json()
-    assert queued["started_at"] is None and queued["finished_at"] is None
+    assert queued["search_started_at"] is None and queued["run_ended_at"] is None
 
     await queries.advance_status(app.state.pool, RUN_ID, "running")
-    started = (await api.get(f"/runs/{RUN_ID}")).json()["started_at"]
-    await queries.advance_status(app.state.pool, RUN_ID, "clustering")
-    clustering = (await api.get(f"/runs/{RUN_ID}")).json()
-    assert started is not None and clustering["started_at"] == started and clustering["finished_at"] is None
+    started = (await api.get(f"/runs/{RUN_ID}")).json()["search_started_at"]
+    await queries.advance_status(app.state.pool, RUN_ID, "clustering", datetime(2026, 12, 14, 1, 0, tzinfo=UTC))
+    await queries.advance_status(app.state.pool, RUN_ID, "analysing", datetime(2026, 12, 14, 1, 5, tzinfo=UTC))
+    # a late or replayed step is ignored, keeping the first time each status was reached
+    await queries.advance_status(app.state.pool, RUN_ID, "clustering", datetime(2026, 12, 14, 1, 9, tzinfo=UTC))
+    analysing = (await api.get(f"/runs/{RUN_ID}")).json()
+    assert started is not None and analysing["search_started_at"] == started and analysing["run_ended_at"] is None
+    assert analysing["status"] == "analysing"
+    assert datetime.fromisoformat(analysing["clustering_started_at"]) == datetime(2026, 12, 14, 1, 0, tzinfo=UTC)
+    assert datetime.fromisoformat(analysing["analysis_started_at"]) == datetime(2026, 12, 14, 1, 5, tzinfo=UTC)
 
     await queries.save_result(app.state.pool, RUN_ID, gzip.compress(b"{}"))
     done = (await api.get(f"/runs/{RUN_ID}")).json()
-    assert done["started_at"] == started and done["finished_at"] >= started
+    assert done["search_started_at"] == started and done["run_ended_at"] >= started
 
 
 async def test_a_cancelled_run_finishes_when_it_stops_not_when_asked(api: httpx.AsyncClient) -> None:
     await seed_run("cancelling")
     cancelling = await queries.get_run(app.state.pool, RUN_ID)
-    assert cancelling is not None and cancelling.finished_at is None
+    assert cancelling is not None and cancelling.run_ended_at is None
 
     await queries.finish_cleanup(app.state.pool, RUN_ID)
     run = await queries.get_run(app.state.pool, RUN_ID)
-    assert run is not None and run.status == "cancelled" and run.finished_at is not None
+    assert run is not None and run.status == "cancelled" and run.run_ended_at is not None
 
 
 async def test_health(api: httpx.AsyncClient) -> None:

@@ -2,6 +2,7 @@ import gzip
 import json
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -62,6 +63,10 @@ async def archived_entries(run_id: str) -> list[dict[str, str]]:
     return [json.loads(line) for chunk in chunks for line in gzip.decompress(chunk["body"]).splitlines()]
 
 
+async def polled_since(runner: FakeRunner, calls: int) -> bool:
+    return any(call.startswith("GET /runs/") for call in runner.calls[calls:])
+
+
 def finish_job(client: redis.Redis, run_id: str, **fields: str) -> None:
     client.xadd(f"run:{run_id}:clustered", fields)
     for job_id, job in client.xrange("pending_runs"):
@@ -69,16 +74,23 @@ def finish_job(client: redis.Redis, run_id: str, **fields: str) -> None:
             client.xdel("pending_runs", job_id)
 
 
-async def test_batch_run_goes_through_clustering_to_done(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
+# The worker's status entries move the run on, timed by the entries themselves.
+async def test_run_goes_through_clustering_and_analysing_to_done(api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis) -> None:
     run_id = await create_run(api)
     runner.state = "finished"
-    await wait_for(lambda: status_is(run_id, "clustering"))
+    entry_times = []
+    for status in ("clustering", "analysing"):
+        entry_id = sync_redis.xadd(f"run:{run_id}:clustered", {"status": status})
+        entry_times.append(datetime.fromtimestamp(int(entry_id.split(b"-")[0]) / 1000, UTC))
+        await wait_for(lambda status=status: status_is(run_id, status))
     final = b'{"graph": {"nodes": [7]}}'
 
     finish_job(sync_redis, run_id, final=final.decode())
 
     await wait_for(lambda: streams_expired(run_id))
-    assert await status_is(run_id, "done")
+    run = await queries.get_run(app.state.pool, run_id)
+    assert run is not None and run.status == "done"
+    assert [run.clustering_started_at, run.analysis_started_at] == entry_times
     body = await queries.get_result_body(app.state.pool, run_id)
     assert body is not None and gzip.decompress(body) == final
     assert 0 < sync_redis.ttl(f"run:{run_id}:clustered") <= supervisor.STREAM_TTL_SECONDS
@@ -147,8 +159,11 @@ async def test_cancelling_batch_waits_for_worker_release_and_discards_its_final(
 ) -> None:
     run_id = await create_run(api)
     job_id = sync_redis.xreadgroup("workers", "worker-1", {"pending_runs": ">"}, count=1)[0][1][0][0]
+    polls = len(runner.calls)
     runner.state = "finished"
-    await wait_for(lambda: status_is(run_id, "clustering"))
+    sync_redis.xadd(f"run:{run_id}:clustered", {"status": "analysing"})
+    await wait_for(lambda: status_is(run_id, "analysing"))
+    await wait_for(lambda: polled_since(runner, polls))
 
     response = await api.post(f"/runs/{run_id}/cancel")
     assert response.status_code == 202 and response.json()["status"] == "cancelling"

@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import cast
 
 import httpx
@@ -13,8 +14,8 @@ from redis.asyncio import Redis
 from app import runner
 from app.db import queries
 from app.log_archive import RunLogArchive
-from app.models import Phase
-from app.redis_names import ABORT, DATA, ERROR, FINAL, JOB_RUN_ID, KIND, PENDING_RUNS, PHASE, clustered_key, runner_logs_key
+from app.models import Phase, Status
+from app.redis_names import ABORT, DATA, ERROR, FINAL, JOB_RUN_ID, KIND, PENDING_RUNS, PHASE, STATUS, clustered_key, runner_logs_key
 from app.runner import RunnerUnavailable
 
 POLL_SECONDS = 2
@@ -129,6 +130,9 @@ async def _read_clustered(state: _RunState) -> None:
                     body = await asyncio.to_thread(gzip.compress, fields[FINAL])
                     await queries.save_result(state.pool, state.run_id, body)
                 state.worker_done = True
+            elif STATUS in fields:
+                at = datetime.fromtimestamp(int(entry_id.split(b"-")[0]) / 1000, UTC)
+                await queries.advance_status(state.pool, state.run_id, cast(Status, fields[STATUS].decode()), at)
             elif PHASE in fields and ERROR in fields:
                 await queries.set_failed(state.pool, state.run_id, cast(Phase, fields[PHASE].decode()), fields[ERROR].decode())
                 state.worker_done = True
@@ -154,9 +158,6 @@ async def _poll_runner(state: _RunState) -> None:
         await queries.advance_status(state.pool, state.run_id, "running")
     elif polled.state == "finished":
         state.runner_done = True
-        run = await queries.get_run(state.pool, state.run_id)
-        if run is not None and not run.stream:
-            await queries.advance_status(state.pool, state.run_id, "clustering")
     elif polled.state == "failed":
         state.runner_done = True
         await queries.set_failed(state.pool, state.run_id, "runner", polled.error or "Runner reported the run as failed without an error message.")
