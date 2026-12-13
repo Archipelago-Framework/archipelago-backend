@@ -78,7 +78,7 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
     redis: Redis = state.redis
     run = await queries.insert_run(state.pool, mint_run_id(), body)
     # Enqueue before starting the runner, so a crash in between leaves a waiting job that recovery cleans up.
-    # The runner never creates its stream (it writes with NOMKSTREAM), so the stream is created here.
+    # The runner and the worker never create their streams (they write with NOMKSTREAM), so both are created here.
     async with redis.pipeline(transaction=True) as pipe:
         pipe.xadd(
             PENDING_RUNS,
@@ -86,6 +86,8 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
         )
         pipe.xgroup_create(runner_logs_key(run.run_id), "created", id="$", mkstream=True)
         pipe.xgroup_destroy(runner_logs_key(run.run_id), "created")
+        pipe.xgroup_create(clustered_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(clustered_key(run.run_id), "created")
         await pipe.execute()
     try:
         started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)

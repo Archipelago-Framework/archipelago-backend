@@ -81,13 +81,24 @@ def chunks(r: redis.Redis, run_id: str, after: bytes, last_entry: float | None) 
         after = chunk.last_id
 
 
+# The API creates the clustered stream with the run, so a missing one means the run is already finished and cleaned up.
+def write(r: redis.Redis, run_id: str, fields: dict[bytes, bytes | str]) -> bool:
+    if r.xadd(clustered_key(run_id), fields, nomkstream=True) is None:
+        log.info("run %s: its streams are already gone, so nothing was written", run_id)
+        return False
+    return True
+
+
 def write_error(r: redis.Redis, run_id: str, phase: str, message: str) -> None:
     log.info("run %s failed in %s: %s", run_id, phase, message)
-    r.xadd(clustered_key(run_id), {PHASE: phase, ERROR: message})
+    write(r, run_id, {PHASE: phase, ERROR: message})
 
 
 def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> None:
     config = Config.model_validate_json(config_json)
+    if not r.exists(clustered_key(run_id)):
+        log.info("run %s: already finished and cleaned up, nothing to do", run_id)
+        return
     last = r.xrevrange(clustered_key(run_id), count=1)
     # a final or error entry means an earlier delivery already finished this job
     if last and (FINAL in last[0][1] or ERROR in last[0][1]):
@@ -126,13 +137,14 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
         for chunk in chunks(r, run_id, after, last_entry):
             tick = time.monotonic()
             update = cs.cluster(chunk.rows, chunk.events)
-            r.xadd(clustered_key(run_id), {COVERS: chunk.last_id, UPDATE: update.model_dump_json()})
+            if not write(r, run_id, {COVERS: chunk.last_id, UPDATE: update.model_dump_json()}):
+                return
             # at most one cluster() per tick: tiny updates each re-send drifting percentiles and weights, bloating clustered and every SSE replay
             # a full read means a backlog, and sleeping would cap catching up at READ_COUNT rows per tick
             if not (chunk.ended or chunk.full):
                 time.sleep(max(0.0, tick + UPDATE_INTERVAL_SECONDS - time.monotonic()))
 
-    r.xadd(clustered_key(run_id), {FINAL: cs.finish().model_dump_json()})
+    write(r, run_id, {FINAL: cs.finish().model_dump_json()})
 
 
 def run_batch(r: redis.Redis, run_id: str, config: Config) -> None:
@@ -141,4 +153,4 @@ def run_batch(r: redis.Redis, run_id: str, config: Config) -> None:
     for chunk in chunks(r, run_id, b"0-0", None):
         rows += chunk.rows
         events += chunk.events
-    r.xadd(clustered_key(run_id), {FINAL: cluster_run(rows, events, config).model_dump_json()})
+    write(r, run_id, {FINAL: cluster_run(rows, events, config).model_dump_json()})

@@ -57,8 +57,8 @@ async def test_create_run_enqueues_the_job_before_starting_the_runner(api: httpx
 
     def at_start() -> None:
         jobs_at_start.append(sync_redis.xlen("pending_runs"))
-        key = f"run:{runner.started['run_id']}:runner_logs"
-        streams_at_start.append((sync_redis.xlen(key), len(sync_redis.xinfo_groups(key))))
+        for key in (f"run:{runner.started['run_id']}:runner_logs", f"run:{runner.started['run_id']}:clustered"):
+            streams_at_start.append((sync_redis.xlen(key), len(sync_redis.xinfo_groups(key))))
 
     runner.on_start = at_start
 
@@ -69,8 +69,8 @@ async def test_create_run_enqueues_the_job_before_starting_the_runner(api: httpx
     assert run["status"] == "running"
     assert run["clustering"] == Config(lsh=True).model_dump(mode="json")
     assert jobs_at_start == [1]
-    # The runner writes with NOMKSTREAM, so its stream must already exist, empty and without the helper group.
-    assert streams_at_start == [(0, 0)]
+    # The runner and the worker write with NOMKSTREAM, so their streams must already exist, empty and without the helper group.
+    assert streams_at_start == [(0, 0), (0, 0)]
     [(_, job)] = sync_redis.xrange("pending_runs")
     assert job[b"run_id"].decode() == run["run_id"]
     assert job[b"stream"] == b"true"

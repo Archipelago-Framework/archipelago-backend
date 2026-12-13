@@ -21,6 +21,13 @@ def short_warm_up(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("archipelago.stream.WARMUP_ROWS", 50)
 
 
+# the API creates the clustered stream with the run, and the worker never creates it
+@pytest.fixture(autouse=True)
+def clustered_stream(sync_redis: redis.Redis, clean_stores: None) -> None:
+    sync_redis.xgroup_create(CLUSTERED, "created", id="$", mkstream=True)
+    sync_redis.xgroup_destroy(CLUSTERED, "created")
+
+
 def split_logs(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return [e["data"] for e in entries if e["kind"] == "row"], [e["data"] for e in entries if e["kind"] == "event"]
 
@@ -178,6 +185,37 @@ def test_clustering_error_is_reported_not_raised(sync_redis: redis.Redis, log_en
 
     [error] = clustered(sync_redis)
     assert error[b"phase"] == b"clustering"
+
+
+def test_stale_job_does_no_work(sync_redis: redis.Redis, log_entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
+    sync_redis.delete(CLUSTERED)
+    monkeypatch.setattr(jobs, "cluster_run", lambda *args: pytest.fail("clustered a cleaned-up run"))
+
+    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, False, CONFIG.model_dump_json().encode())
+
+    assert not sync_redis.exists(CLUSTERED)
+
+
+# A write after the streams expired would recreate the clustered stream with no TTL, holding a result nothing reads.
+def test_job_stops_without_recreating_expired_streams(
+    sync_redis: redis.Redis, log_entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Expiring(ClusterStream):
+        def cluster(self, rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> Any:
+            sync_redis.delete(CLUSTERED)
+            return super().cluster(rows, events)
+
+        def finish(self) -> Any:
+            pytest.fail("finished a cleaned-up run")
+
+    monkeypatch.setattr(jobs, "ClusterStream", Expiring)
+    push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
+
+    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, True, CONFIG.model_dump_json().encode())
+    jobs.write_error(sync_redis, SYNTHETIC_RUN_ID, "runner", "Run cancelled.")
+
+    assert not sync_redis.exists(CLUSTERED)
 
 
 def enqueue(client: redis.Redis) -> bytes:
