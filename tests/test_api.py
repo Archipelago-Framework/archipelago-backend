@@ -262,8 +262,9 @@ async def test_runner_rejection_fails_the_run_and_aborts_the_job(api: httpx.Asyn
 @pytest.mark.parametrize(
     ("answer", "message"),
     [
-        (httpx.ConnectError("connection refused"), "connection refused"),
-        (httpx.Response(503, json={"error": "runner is shutting down"}), "runner is shutting down"),
+        (httpx.ConnectError("connection refused"), "Couldn't reach the runner"),
+        (httpx.ReadTimeout("timed out"), "The runner timed out."),
+        (httpx.Response(503, json={"error": "runner is shutting down"}), "The runner couldn't start the run."),
     ],
 )
 async def test_failed_start_gives_502_and_fails_the_run(

@@ -3,6 +3,7 @@ import base64
 import binascii
 import gzip
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -31,6 +32,7 @@ RUNS_PAGE_SIZE = 20
 STREAM_ID = re.compile(r"^\d+-\d+$")
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _sse(event: str, data: bytes, event_id: bytes | None = None) -> bytes:
@@ -65,6 +67,7 @@ async def get_presets(request: Request) -> Response:
     try:
         body = await runner.presets(request.app.state.runner)
     except RunnerUnavailable as e:
+        logger.warning("fetching presets failed: %s", e.detail)
         raise HTTPException(502, str(e)) from e
     return Response(body, media_type="application/json")
 
@@ -93,6 +96,7 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
         start_supervisor(run.run_id, state.pool, redis, state.runner, runner_done=True, abort_sent=True)
         raise HTTPException(422, str(e)) from e
     except RunnerUnavailable as e:
+        logger.warning("starting %s failed: %s", run.run_id, e.detail)
         await queries.set_failed(state.pool, run.run_id, "runner", str(e))
         await write_abort(redis, run.run_id, str(e))
         # the start may have reached the runner before the error, so the supervisor still polls and cancels it

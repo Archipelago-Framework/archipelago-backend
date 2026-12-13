@@ -19,7 +19,9 @@ class RunnerRejected(Exception):
 
 
 class RunnerUnavailable(Exception):
-    pass
+    def __init__(self, message: str, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.detail = detail or message
 
 
 def make_client(base_url: str) -> httpx.AsyncClient:
@@ -29,8 +31,12 @@ def make_client(base_url: str) -> httpx.AsyncClient:
 async def _request(client: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:
     try:
         return await client.request(method, path, **kwargs)
+    except httpx.TimeoutException as e:
+        raise RunnerUnavailable("The runner timed out.", f"{method} {path}: {type(e).__name__}: {e}") from e
+    except httpx.ConnectError as e:
+        raise RunnerUnavailable("Couldn't reach the runner. It may be stopped or restarting.", f"{method} {path}: {type(e).__name__}: {e}") from e
     except httpx.HTTPError as e:
-        raise RunnerUnavailable(f"runner unreachable: {type(e).__name__}: {e}") from e
+        raise RunnerUnavailable("The connection to the runner dropped.", f"{method} {path}: {type(e).__name__}: {e}") from e
 
 
 def _error_text(response: httpx.Response) -> str:
@@ -55,7 +61,7 @@ async def health(client: httpx.AsyncClient) -> bool:
 async def presets(client: httpx.AsyncClient) -> bytes:
     response = await _request(client, "GET", "/presets")
     if response.status_code != 200:
-        raise RunnerUnavailable(f"runner answered {response.status_code} to /presets")
+        raise RunnerUnavailable("The runner couldn't list its presets.", f"runner answered {response.status_code} to /presets")
     return response.content
 
 
@@ -65,7 +71,8 @@ async def start(client: httpx.AsyncClient, run_id: str, preset: str, overrides: 
         return RunnerStatus(state=response.json()["state"], error=None)
     if response.status_code == 422:
         raise RunnerRejected(_error_text(response))
-    raise RunnerUnavailable(f"runner answered {response.status_code} to the start: {_error_text(response)}")
+    reason = _error_text(response).strip()
+    raise RunnerUnavailable("The runner couldn't start the run.", f"runner answered {response.status_code} to the start: {reason}")
 
 
 async def status(client: httpx.AsyncClient, run_id: str) -> RunnerStatus:
