@@ -1,5 +1,6 @@
 import json
 import logging
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -10,6 +11,7 @@ from archipelago import ClusteringError, ClusterStream, Config, cluster_run
 
 from app.redis_names import ABORT, COVERS, DATA, ERROR, EVENT, FINAL, KIND, PHASE, ROW, UPDATE, clustered_key, runner_logs_key
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 UPDATE_INTERVAL_SECONDS = 1
 IDLE_TIMEOUT_SECONDS = 900
 READ_COUNT = 10_000
@@ -92,6 +94,12 @@ def write(r: redis.Redis, run_id: str, fields: dict[bytes, bytes | str]) -> bool
 def write_error(r: redis.Redis, run_id: str, phase: str, message: str) -> None:
     log.info("run %s failed in %s: %s", run_id, phase, message)
     write(r, run_id, {PHASE: phase, ERROR: message})
+
+
+# A spawned process starts without the worker's logging setup or Redis connection.
+def run_child(url: str, run_id: str, stream: bool, config_json: bytes) -> None:
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format=LOG_FORMAT)
+    run_job(redis.Redis.from_url(url, decode_responses=False, socket_timeout=30), run_id, stream, config_json)
 
 
 def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> None:

@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+import os
 from datetime import datetime
 from typing import Any
 
@@ -366,7 +367,7 @@ async def test_attractors_reach_sse_and_the_stored_result(
     push_logs(sync_redis, run_id, run_logs)
     runner.state = "finished"
 
-    await asyncio.to_thread(worker_main.process_next, sync_redis, "worker-1")
+    await asyncio.to_thread(worker_main.process_next, sync_redis, "worker-1", os.environ["ARCHIPELAGO_REDIS_URL"])
 
     [(final_id, fields)] = sync_redis.xrevrange(clustered_key(run_id), count=1)
     final = fields[FINAL]
