@@ -2,14 +2,14 @@
 
 **Archipelago** is an explainability platform for distributed (island-model) evolutionary algorithms.
 
-This is the backend for Archipelago. It starts runs on the runner service, hands each run's logs to clustering workers over Redis streams, streams the live search trajectory network to the dashboard over server-sent events (SSE), and stores finished results in the DB. The clustering itself is done by the [archipelago](https://github.com/FYP-Archipelago/archipelago) module.
+This is the backend for Archipelago. It starts runs on the runner service, hands each run's logs to clustering workers over Redis streams, streams the live search trajectory network to the dashboard over server-sent events (SSE), and stores finished results in the DB. The clustering itself is done by the [archipelago](https://github.com/Archipelago-Framework/archipelago) module.
 
 ## Development
 
 1. Clone the repository:
 
    ```bash
-   git clone https://github.com/FYP-Archipelago/archipelago-backend
+   git clone https://github.com/Archipelago-Framework/archipelago-backend
    cd archipelago-backend
    ```
 
