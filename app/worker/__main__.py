@@ -2,14 +2,17 @@ import json
 import logging
 import multiprocessing
 import os
+import signal
 import socket
 import sys
 import time
 
 import redis
 
+from app import logs
+from app.logs import setup_logging
 from app.redis_names import ABORT, DATA, ERROR, FINAL, GROUP, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, KIND, PENDING_RUNS, clustered_key, runner_logs_key
-from app.worker.jobs import LOG_FORMAT, run_child, write_error
+from app.worker.jobs import run_child, write_error
 
 CLAIM_IDLE_MS = 60000
 HEARTBEAT_SECONDS = 15
@@ -29,8 +32,9 @@ def abort_message(r: redis.Redis, run_id: str) -> str | None:
 
 def run_in_child(r: redis.Redis, url: str, name: str, job_id: bytes, run_id: str, stream: bool, config_json: bytes) -> None:
     # spawn, not fork: a forked child would share this process's Redis connection
-    child = multiprocessing.get_context("spawn").Process(target=run_child, args=(url, run_id, stream, config_json), daemon=True)
+    child = multiprocessing.get_context("spawn").Process(target=run_child, args=(url, name, run_id, stream, config_json), daemon=True)
     child.start()
+    log.info("job started", extra={"pid": child.pid})
     try:
         last_beat = time.monotonic()
         while True:
@@ -44,12 +48,12 @@ def run_in_child(r: redis.Redis, url: str, name: str, job_id: bytes, run_id: str
                     last_beat = time.monotonic()
                 message = abort_message(r, run_id)
             except redis.RedisError:
-                log.exception("run %s: heartbeat or abort check failed", run_id)
+                log.exception("heartbeat failed")
                 continue
             if message is not None:
                 child.kill()
                 child.join()
-                log.info("run %s: stopped its job after an abort", run_id)
+                log.info("job aborted", extra={"reason": message})
                 last = r.xrevrange(clustered_key(run_id), count=1)
                 # the job may have written its final or error just before it was stopped
                 if not (last and (FINAL in last[0][1] or ERROR in last[0][1])):
@@ -66,6 +70,7 @@ def run_in_child(r: redis.Redis, url: str, name: str, job_id: bytes, run_id: str
 # Takes one abandoned or new job, if there is one, and runs it to the end.
 def process_next(r: redis.Redis, name: str, url: str) -> None:
     claimed = r.xautoclaim(PENDING_RUNS, GROUP, name, CLAIM_IDLE_MS, "0-0", count=1)[1]
+    reclaimed = bool(claimed)
     if not claimed:
         read = r.xreadgroup(GROUP, name, {PENDING_RUNS: ">"}, count=1, block=5000)  # ms
         claimed = read[0][1] if read else []
@@ -73,26 +78,37 @@ def process_next(r: redis.Redis, name: str, url: str) -> None:
         return
     job_id, fields = claimed[0]
     run_id = fields[JOB_RUN_ID].decode()
-
-    # XAUTOCLAIM counts as a delivery, so a job re-claimed once is at 2
-    deliveries = r.xpending_range(PENDING_RUNS, GROUP, job_id, job_id, 1)[0]["times_delivered"]
-    if deliveries > MAX_DELIVERIES:
-        write_error(r, run_id, "internal", "The run kept failing on the workers, so it was stopped.")
-    else:
-        log.info("run %s: starting (delivery %d)", run_id, deliveries)
-        run_in_child(r, url, name, job_id, run_id, fields[JOB_STREAM] == b"true", fields[JOB_CONFIG])
-    # ack last: until then a crash leaves the job pending for another worker to claim
-    r.xack(PENDING_RUNS, GROUP, job_id)
-    r.xdel(PENDING_RUNS, job_id)
-    log.info("run %s: done", run_id)
+    token = logs.run_id.set(run_id)
+    try:
+        # XAUTOCLAIM counts as a delivery, so a job re-claimed once is at 2
+        deliveries = r.xpending_range(PENDING_RUNS, GROUP, job_id, job_id, 1)[0]["times_delivered"]
+        start = time.monotonic()
+        if deliveries > MAX_DELIVERIES:
+            log.error("job dropped", extra={"deliveries": deliveries, "max_deliveries": MAX_DELIVERIES})
+            write_error(r, run_id, "internal", "The run kept failing on the workers, so it was stopped.")
+        else:
+            log.info(
+                "job claimed",
+                extra={"job_id": job_id.decode(), "delivery": deliveries, "reclaimed": reclaimed, "stream": fields[JOB_STREAM] == b"true"},
+            )
+            run_in_child(r, url, name, job_id, run_id, fields[JOB_STREAM] == b"true", fields[JOB_CONFIG])
+        # ack last: until then a crash leaves the job pending for another worker to claim
+        r.xack(PENDING_RUNS, GROUP, job_id)
+        r.xdel(PENDING_RUNS, job_id)
+        log.info("job finished", extra={"duration_seconds": round(time.monotonic() - start, 1)})
+    except (SystemExit, KeyboardInterrupt):
+        log.info("job interrupted", extra={"reason": "worker stopping; the job stays pending for another worker"})
+        raise
+    finally:
+        logs.run_id.reset(token)
 
 
 def main() -> None:
-    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format=LOG_FORMAT)
     url = os.environ.get("ARCHIPELAGO_REDIS_URL")
     if url is None:
         sys.exit("missing required environment variable ARCHIPELAGO_REDIS_URL")
     name = os.environ.get("ARCHIPELAGO_WORKER_NAME", f"{socket.gethostname()}-{os.getpid()}")
+    setup_logging("worker", worker=name)
     # redis-py 8 defaults to a 5 s socket timeout, which would cut the 5 s blocking read
     r = redis.Redis.from_url(url, decode_responses=False, socket_timeout=30)
     try:
@@ -100,14 +116,22 @@ def main() -> None:
     except redis.ResponseError as e:
         if "BUSYGROUP" not in str(e):
             raise
-    log.info("worker %s started", name)
+    log.info("worker started", extra={"pid": os.getpid()})
 
-    while True:
-        try:
-            process_next(r, name, url)
-        except Exception:
-            log.exception("worker loop failed; a held job stays unacked for re-claim")
-            time.sleep(ERROR_BACKOFF_SECONDS)
+    # Docker and systemd stop a worker with SIGTERM; raising unwinds the loop so the stop is logged and a running job is killed.
+    def stop(_signum: int, _frame: object) -> None:
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while True:
+            try:
+                process_next(r, name, url)
+            except Exception:
+                log.exception("worker error", extra={"reason": "a held job stays pending for another worker"})
+                time.sleep(ERROR_BACKOFF_SECONDS)
+    finally:
+        log.info("worker stopping")
 
 
 if __name__ == "__main__":

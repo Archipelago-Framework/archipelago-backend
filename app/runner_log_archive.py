@@ -49,7 +49,7 @@ class RunLogArchive:
             try:
                 await self._archive_from_checkpoint()
             except Exception:
-                logger.exception("archiving runner logs for %s failed", self.run_id)
+                logger.exception("log archiving failed", extra={"retry_in_seconds": self.retry_seconds})
                 await asyncio.sleep(self.retry_seconds)
                 self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)
 
@@ -73,4 +73,8 @@ class RunLogArchive:
             await queries.save_run_log_chunk(self.pool, self.run_id, chunk_number + 1, last_stream_id, body)
             chunk_number += 1
             self.last_stream_id = last_stream_id
+            logger.debug(
+                "runner logs archived",
+                extra={"chunk": chunk_number, "entries": len(entries), "compressed_bytes": len(body), "last_stream_id": last_stream_id},
+            )
             self.retry_seconds = RETRY_SECONDS
