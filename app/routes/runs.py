@@ -106,10 +106,10 @@ async def get_run(run_id: str, request: Request, session: CurrentSession) -> Run
 
 
 @router.patch("/runs/{run_id}", response_model=RunStatus, responses={404: {"description": "Run not found"}})
-async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatus:
-    run = await runs.rename_run(request.app.state.pool, run_id, body.run_name) if is_run_id(run_id) else None
+async def rename_run(run_id: str, body: RenameRun, request: Request, session: CsrfSession) -> RunStatus:
+    run = await runs.rename_run(request.app.state.pool, run_id, session.user_id, body.run_name) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "Run not found")
     return run
 
 
@@ -118,16 +118,16 @@ async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatu
     status_code=204,
     responses={404: {"description": "Run not found"}, 409: {"description": "Run is active, cancelling, or awaiting cleanup"}},
 )
-async def delete_run(run_id: str, request: Request) -> Response:
+async def delete_run(run_id: str, request: Request, session: CsrfSession) -> Response:
     state: Any = request.app.state
-    if is_run_id(run_id) and await runs.delete_run(state.pool, run_id):
+    if is_run_id(run_id) and await runs.delete_run(state.pool, run_id, session.user_id):
         return Response(status_code=204)
-    run = await runs.get_run(state.pool, run_id) if is_run_id(run_id) else None
+    run = await runs.get_owned_run(state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "Run not found")
     if run.status in FINISHED_STATUSES:
-        raise HTTPException(409, "run cleanup is still in progress")
-    raise HTTPException(409, "run is still cancelling" if run.status == "cancelling" else "cancel the run before deleting it")
+        raise HTTPException(409, "Run cleanup is still in progress")
+    raise HTTPException(409, "Run is still cancelling" if run.status == "cancelling" else "Cancel the run before deleting it")
 
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})

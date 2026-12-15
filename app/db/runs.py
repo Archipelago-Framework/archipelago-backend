@@ -51,23 +51,23 @@ async def get_owned_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -
     return _to_run_status(row) if row else None
 
 
-async def rename_run(pool: AsyncConnectionPool, run_id: str, run_name: str) -> RunStatus | None:
+async def rename_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID, run_name: str) -> RunStatus | None:
     async with pool.connection() as conn:
         cur = await conn.execute(
             "UPDATE runs SET run_name = %s, "
             "updated_at = CASE WHEN run_name IS DISTINCT FROM %s THEN now() ELSE updated_at END "
-            "WHERE run_id = %s RETURNING *",
-            (run_name, run_name, run_id),
+            "WHERE run_id = %s AND user_id = %s RETURNING *",
+            (run_name, run_name, run_id, user_id),
         )
         row = await cur.fetchone()
     return _to_run_status(row) if row else None
 
 
-async def delete_run(pool: AsyncConnectionPool, run_id: str) -> bool:
+async def delete_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> bool:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "DELETE FROM runs WHERE run_id = %s AND status = ANY(%s) AND streams_expired",
-            (run_id, FINISHED_STATUSES),
+            "DELETE FROM runs WHERE run_id = %s AND user_id = %s AND status = ANY(%s) AND streams_expired",
+            (run_id, user_id, FINISHED_STATUSES),
         )
     return cur.rowcount == 1
 

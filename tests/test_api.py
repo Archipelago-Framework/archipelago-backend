@@ -145,11 +145,11 @@ async def test_rename_and_delete_of_a_missing_run_return_not_found(api: httpx.As
 @pytest.mark.parametrize(
     ("status", "detail"),
     [
-        ("queued", "cancel the run before deleting it"),
-        ("running", "cancel the run before deleting it"),
-        ("clustering", "cancel the run before deleting it"),
-        ("cancelling", "run is still cancelling"),
-        ("failed", "run cleanup is still in progress"),
+        ("queued", "Cancel the run before deleting it"),
+        ("running", "Cancel the run before deleting it"),
+        ("clustering", "Cancel the run before deleting it"),
+        ("cancelling", "Run is still cancelling"),
+        ("failed", "Run cleanup is still in progress"),
     ],
 )
 async def test_delete_refuses_a_run_until_it_is_finished_and_cleaned_up(api: httpx.AsyncClient, runner: FakeRunner, status: str, detail: str) -> None:

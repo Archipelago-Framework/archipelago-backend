@@ -164,8 +164,9 @@ async def test_cleanup_deletes_only_expired_sessions(browser: httpx.AsyncClient)
 
 
 # The dashboard is on another origin, so without these headers browsers would block every request that sends cookies or the CSRF token.
-async def test_cors_lets_only_our_origin_send_credentials(browser: httpx.AsyncClient) -> None:
-    preflight = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type,x-csrf-token"}
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+async def test_cors_lets_only_our_origin_send_credentials(browser: httpx.AsyncClient, method: str) -> None:
+    preflight = {"Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type,x-csrf-token"}
 
     ours = await browser.options("/runs", headers={**preflight, "Origin": ORIGIN})
     theirs = await browser.options("/runs", headers={**preflight, "Origin": "https://evil.example"})

@@ -18,6 +18,7 @@ from tests.conftest import LOGIN, ORIGIN, FakeRunner, cookie_headers, csrf_heade
 pytestmark = pytest.mark.anyio
 
 BODY = {"run_name": "baseline", "preset": "de-rastrigin", "run_settings": {}, "stream": True, "clustering": {"lsh": True}}
+RENAME = {"run_name": "renamed"}
 
 
 async def seed_run(owner: httpx.Response) -> str:
@@ -32,13 +33,16 @@ async def seed_run(owner: httpx.Response) -> str:
         ("GET", "/runs"),
         ("POST", "/runs"),
         ("GET", "/runs/{id}"),
+        ("PATCH", "/runs/{id}"),
+        ("DELETE", "/runs/{id}"),
         ("GET", "/runs/{id}/result"),
         ("POST", "/runs/{id}/cancel"),
         ("GET", "/runs/{id}/events"),
     ],
 )
 async def test_run_routes_need_a_session(browser: httpx.AsyncClient, runner: FakeRunner, method: str, path: str) -> None:
-    response = await browser.request(method, path.format(id=mint_run_id()), json=BODY if path == "/runs" else None, headers={"Origin": ORIGIN})
+    body = BODY if path == "/runs" else RENAME if method == "PATCH" else None
+    response = await browser.request(method, path.format(id=mint_run_id()), json=body, headers={"Origin": ORIGIN})
 
     assert response.status_code == 401 and response.json() == {"detail": "Authentication required"}
     assert runner.calls == []
@@ -50,6 +54,9 @@ async def test_run_changes_need_our_origin_and_csrf_token(
 ) -> None:
     owner = await register(browser)
     run_id = await seed_run(owner)
+    finished_id = await seed_run(owner)
+    await runs.set_failed(app.state.pool, finished_id, "runner", "island crashed")
+    await runs.finish_cleanup(app.state.pool, finished_id)
     headers = csrf_headers(owner)
     if problem == "no csrf token":
         del headers["X-CSRF-Token"]
@@ -63,11 +70,14 @@ async def test_run_changes_need_our_origin_and_csrf_token(
 
     created = await browser.post("/runs", json=BODY, headers=headers)
     cancelled = await browser.post(f"/runs/{run_id}/cancel", headers=headers)
+    renamed = await browser.patch(f"/runs/{run_id}", json=RENAME, headers=headers)
+    deleted = await browser.delete(f"/runs/{finished_id}", headers=headers)
 
-    assert created.status_code == cancelled.status_code == 403
+    assert created.status_code == cancelled.status_code == renamed.status_code == deleted.status_code == 403
     assert runner.calls == [] and sync_redis.xlen("pending_runs") == 0
     run = await runs.get_run(app.state.pool, run_id)
-    assert run is not None and run.status == "queued"
+    assert run is not None and run.status == "queued" and run.run_name == BODY["run_name"]
+    assert await runs.get_run(app.state.pool, finished_id) is not None
 
 
 async def test_a_new_run_belongs_to_the_session_that_created_it(browser: httpx.AsyncClient) -> None:
@@ -85,13 +95,16 @@ async def test_other_users_runs_are_not_found(browser: httpx.AsyncClient, runner
     outsider = await register(browser, email="other@example.com")
     run_id = await seed_run(owner)
     await runs.save_result(app.state.pool, run_id, gzip.compress(b'{"graph": {}}'))
+    # Cleaned up, so only ownership stops the outsider's delete
+    await runs.finish_cleanup(app.state.pool, run_id)
 
     assert (await browser.get("/runs", headers=cookie_headers(outsider))).json() == {"runs": [], "next_cursor": None}
-    for method, path in (("GET", ""), ("GET", "/result"), ("GET", "/events"), ("POST", "/cancel")):
-        response = await browser.request(method, f"/runs/{run_id}{path}", headers=csrf_headers(outsider))
+    for method, path in (("GET", ""), ("GET", "/result"), ("GET", "/events"), ("POST", "/cancel"), ("PATCH", ""), ("DELETE", "")):
+        body = RENAME if method == "PATCH" else None
+        response = await browser.request(method, f"/runs/{run_id}{path}", json=body, headers=csrf_headers(outsider))
         assert response.status_code == 404 and response.json() == {"detail": "Run not found"}
     run = await runs.get_run(app.state.pool, run_id)
-    assert run is not None and run.status == "done" and runner.calls == []
+    assert run is not None and run.status == "done" and run.run_name == BODY["run_name"] and runner.calls == []
     assert (await browser.get(f"/runs/{run_id}/result", headers=cookie_headers(owner))).json() == {"graph": {}}
 
 
