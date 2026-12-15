@@ -32,7 +32,8 @@ async def _start_session(request: Request, response: Response, user: User) -> Se
     if previous:
         await auth_db.delete_session(state.pool, hash_token(previous))
     access, refresh = mint_token(), mint_token()
-    session = await auth_db.create_session(state.pool, user.id, hash_token(access), hash_token(refresh), mint_token())
+    user_agent = request.headers.get("user-agent")
+    session = await auth_db.create_session(state.pool, user.id, hash_token(access), hash_token(refresh), mint_token(), user_agent)
     _set_cookies(response, state.settings.cookie_secure, session, access, refresh)
     return _body(user, session)
 

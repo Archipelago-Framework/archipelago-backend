@@ -7,6 +7,8 @@ from app.models.auth import Session, User
 
 ACCESS_LIFETIME = timedelta(hours=4)
 REFRESH_LIFETIME = timedelta(days=30)  # Time from login
+ACTIVITY_WRITE_INTERVAL = timedelta(minutes=5)  # A session's last_active_at is rewritten at most this often, so most requests don't write
+USER_AGENT_MAX = 512
 
 USER_COLUMNS = "id, email, full_name, institution, created_at"
 SESSION_COLUMNS = "id, user_id, csrf_token, access_expires_at, refresh_expires_at"
@@ -41,12 +43,24 @@ async def get_login(pool: AsyncConnectionPool, email: str) -> tuple[User, str] |
     return User(**row), password_hash
 
 
-async def create_session(pool: AsyncConnectionPool, user_id: UUID, access_token_hash: bytes, refresh_token_hash: bytes, csrf_token: str) -> Session:
+async def create_session(
+    pool: AsyncConnectionPool, user_id: UUID, access_token_hash: bytes, refresh_token_hash: bytes, csrf_token: str, user_agent: str | None
+) -> Session:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "INSERT INTO auth_sessions (id, user_id, access_token_hash, refresh_token_hash, csrf_token, access_expires_at, refresh_expires_at) "
-            f"VALUES (%s, %s, %s, %s, %s, now() + %s, now() + %s) RETURNING {SESSION_COLUMNS}",
-            (uuid4(), user_id, access_token_hash, refresh_token_hash, csrf_token, ACCESS_LIFETIME, REFRESH_LIFETIME),
+            "INSERT INTO auth_sessions "
+            "(id, user_id, access_token_hash, refresh_token_hash, csrf_token, user_agent, access_expires_at, refresh_expires_at) "
+            f"VALUES (%s, %s, %s, %s, %s, %s, now() + %s, now() + %s) RETURNING {SESSION_COLUMNS}",
+            (
+                uuid4(),
+                user_id,
+                access_token_hash,
+                refresh_token_hash,
+                csrf_token,
+                user_agent[:USER_AGENT_MAX] if user_agent else None,
+                ACCESS_LIFETIME,
+                REFRESH_LIFETIME,
+            ),
         )
         row = await cur.fetchone()
     assert row is not None
@@ -56,7 +70,11 @@ async def create_session(pool: AsyncConnectionPool, user_id: UUID, access_token_
 async def get_session(pool: AsyncConnectionPool, access_token_hash: bytes) -> Session | None:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            f"SELECT {SESSION_COLUMNS} FROM auth_sessions WHERE access_token_hash = %s AND access_expires_at > now()", (access_token_hash,)
+            f"WITH found AS (SELECT {SESSION_COLUMNS}, last_active_at FROM auth_sessions WHERE access_token_hash = %s AND access_expires_at > now()), "
+            "touched AS (UPDATE auth_sessions SET last_active_at = now() FROM found "
+            "WHERE auth_sessions.id = found.id AND found.last_active_at < now() - %s) "
+            f"SELECT {SESSION_COLUMNS} FROM found",
+            (access_token_hash, ACTIVITY_WRITE_INTERVAL),
         )
         row = await cur.fetchone()
     return Session(**row) if row else None
@@ -73,7 +91,7 @@ async def is_session_active(pool: AsyncConnectionPool, session_id: UUID) -> bool
 async def refresh_session(pool: AsyncConnectionPool, refresh_token_hash: bytes, new_access_hash: bytes, new_refresh_hash: bytes) -> Session | None:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "UPDATE auth_sessions SET access_token_hash = %s, refresh_token_hash = %s, "
+            "UPDATE auth_sessions SET access_token_hash = %s, refresh_token_hash = %s, last_active_at = clock_timestamp(), "
             "access_expires_at = LEAST(clock_timestamp() + %s, refresh_expires_at) "
             f"WHERE refresh_token_hash = %s AND refresh_expires_at > clock_timestamp() RETURNING {SESSION_COLUMNS}",
             (new_access_hash, new_refresh_hash, ACCESS_LIFETIME, refresh_token_hash),

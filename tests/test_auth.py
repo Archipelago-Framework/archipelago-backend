@@ -192,3 +192,27 @@ def test_cookies_are_https_only_unless_explicitly_turned_off(monkeypatch: pytest
         monkeypatch.setenv("ARCHIPELAGO_COOKIE_SECURE", value)
 
     assert load_settings().cookie_secure is secure
+
+
+# Kept for a device list later: what browser each session came from, and when it was last used.
+async def test_a_login_records_the_browser_it_came_from(browser: httpx.AsyncClient) -> None:
+    await register(browser)
+    login = await browser.post("/auth/login", json=LOGIN, headers={"Origin": ORIGIN, "User-Agent": "Mozilla/5.0 (X11; Linux) Firefox/150"})
+
+    assert login.status_code == 200
+    async with app.state.pool.connection() as conn:
+        rows = await (await conn.execute("SELECT user_agent FROM auth_sessions ORDER BY created_at")).fetchall()
+    assert rows[-1]["user_agent"] == "Mozilla/5.0 (X11; Linux) Firefox/150"
+
+
+@pytest.mark.parametrize(("idle_seconds", "touched"), [(60, False), (3600, True)])
+async def test_a_request_marks_the_session_active_only_once_it_has_gone_stale(browser: httpx.AsyncClient, idle_seconds: int, touched: bool) -> None:
+    session = await register(browser)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("UPDATE auth_sessions SET last_active_at = now() - %s * interval '1 second'", (idle_seconds,))
+
+    assert (await browser.get("/auth/me", headers=cookie_headers(session))).status_code == 200
+
+    async with app.state.pool.connection() as conn:
+        row = await (await conn.execute("SELECT now() - last_active_at < interval '10 seconds' AS recent FROM auth_sessions")).fetchone()
+    assert row["recent"] is touched

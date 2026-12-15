@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     access_token_hash bytea NOT NULL UNIQUE,
     refresh_token_hash bytea NOT NULL UNIQUE,
     csrf_token text NOT NULL,
+    user_agent text,
     created_at timestamptz NOT NULL DEFAULT now(),
+    last_active_at timestamptz NOT NULL DEFAULT now(),
     access_expires_at timestamptz NOT NULL,
     refresh_expires_at timestamptz NOT NULL,
     CHECK (access_expires_at <= refresh_expires_at)
