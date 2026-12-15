@@ -10,7 +10,7 @@ import httpx
 import pytest
 import redis
 
-from app import log_archive, supervisor
+from app import runner_log_archive, supervisor
 from app.db import queries
 from app.main import app
 from app.models import CreateRun
@@ -382,7 +382,7 @@ async def test_api_restart_reattaches_unfinished_runs(running_app: Callable[[], 
 async def test_run_log_archive_resumes_from_its_checkpoint_on_restart(
     running_app: Callable[[], Any], runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(log_archive, "READ_COUNT", 1)
+    monkeypatch.setattr(runner_log_archive, "READ_COUNT", 1)
     entries = [
         {"kind": "event", "data": {"type": "run_start"}},
         {"kind": "row", "data": {"type": "evaluation", "fitness": 10}},
@@ -411,12 +411,12 @@ async def test_run_log_archive_resumes_from_its_checkpoint_on_restart(
 async def test_run_log_archive_retries_a_failed_write_before_expiring_logs(
     api: httpx.AsyncClient, runner: FakeRunner, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(log_archive, "RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(runner_log_archive, "RETRY_SECONDS", 0.1)
     writes_failed = anyio.Event()
     allow_write = anyio.Event()
     cleanup_waiting = anyio.Event()
     save = queries.save_run_log_chunk
-    caught_up = log_archive.RunLogArchive.caught_up
+    caught_up = runner_log_archive.RunLogArchive.caught_up
 
     async def flaky_save(*args: Any) -> None:
         if not allow_write.is_set():
@@ -424,14 +424,14 @@ async def test_run_log_archive_retries_a_failed_write_before_expiring_logs(
             raise RuntimeError("archive write failed")
         await save(*args)
 
-    async def observe_cleanup(archive: log_archive.RunLogArchive) -> bool:
+    async def observe_cleanup(archive: runner_log_archive.RunLogArchive) -> bool:
         ready = await caught_up(archive)
         if not ready:
             cleanup_waiting.set()
         return ready
 
     monkeypatch.setattr(queries, "save_run_log_chunk", flaky_save)
-    monkeypatch.setattr(log_archive.RunLogArchive, "caught_up", observe_cleanup)
+    monkeypatch.setattr(runner_log_archive.RunLogArchive, "caught_up", observe_cleanup)
     run_id = await create_run(api)
     [entry_id] = push_logs(sync_redis, run_id, [{"kind": "event", "data": {"type": "run_end", "termination_reason": "completed"}}])
     runner.state = "finished"

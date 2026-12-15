@@ -13,10 +13,10 @@ from redis.asyncio import Redis
 
 from app import runner
 from app.db import queries
-from app.log_archive import RunLogArchive
 from app.models import Phase, Status
 from app.redis_names import ABORT, DATA, ERROR, FINAL, JOB_RUN_ID, KIND, PENDING_RUNS, PHASE, STATUS, clustered_key, runner_logs_key
 from app.runner import RunnerUnavailable
+from app.runner_log_archive import RunLogArchive
 
 POLL_SECONDS = 2
 RUNNER_MIA_SECONDS = 60
