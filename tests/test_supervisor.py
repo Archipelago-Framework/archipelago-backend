@@ -17,7 +17,13 @@ from tests.conftest import AUTH_HEADERS, TEST_USER_ID, FakeRunner
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("run_user")]
 
-BODY: dict[str, Any] = {"preset": "de-rastrigin", "overrides": {}, "stream": False, "clustering": {"lsh": True}}
+BODY: dict[str, Any] = {
+    "run_name": "baseline",
+    "preset": "de-rastrigin",
+    "run_settings": {"num_islands": 4},
+    "stream": False,
+    "clustering": {"lsh": True},
+}
 
 
 async def create_run(api: httpx.AsyncClient, **body: Any) -> str:

@@ -17,7 +17,7 @@ from tests.conftest import LOGIN, ORIGIN, FakeRunner, cookie_headers, csrf_heade
 
 pytestmark = pytest.mark.anyio
 
-BODY = {"preset": "de-rastrigin", "overrides": {}, "stream": True, "clustering": {"lsh": True}}
+BODY = {"run_name": "baseline", "preset": "de-rastrigin", "run_settings": {}, "stream": True, "clustering": {"lsh": True}}
 
 
 async def seed_run(owner: httpx.Response) -> str:

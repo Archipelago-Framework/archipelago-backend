@@ -13,7 +13,7 @@ from app import runner
 from app.auth import CsrfSession, CurrentSession, require_session
 from app.db import runs
 from app.ids import is_run_id, mint_run_id
-from app.models.runs import CreateRun, RunPage, RunStatus, Status
+from app.models.runs import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
 from app.redis_names import JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS
 from app.runner import RunnerRejected, RunnerUnavailable
 from app.supervisor import start_supervisor, write_abort
@@ -62,7 +62,7 @@ async def create_run(body: CreateRun, request: Request, session: CsrfSession) ->
         {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
     )
     try:
-        started = await runner.start(state.runner, run.run_id, run.preset, run.overrides)
+        started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)
     except RunnerRejected as e:
         await runs.set_failed(state.pool, run.run_id, "runner", str(e))
         # A worker may already hold the job, and the abort makes it let go
@@ -103,6 +103,31 @@ async def get_run(run_id: str, request: Request, session: CurrentSession) -> Run
     if run is None:
         raise HTTPException(404, "Run not found")
     return run
+
+
+@router.patch("/runs/{run_id}", response_model=RunStatus, responses={404: {"description": "Run not found"}})
+async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatus:
+    run = await runs.rename_run(request.app.state.pool, run_id, body.run_name) if is_run_id(run_id) else None
+    if run is None:
+        raise HTTPException(404, "run not found")
+    return run
+
+
+@router.delete(
+    "/runs/{run_id}",
+    status_code=204,
+    responses={404: {"description": "Run not found"}, 409: {"description": "Run is active, cancelling, or awaiting cleanup"}},
+)
+async def delete_run(run_id: str, request: Request) -> Response:
+    state: Any = request.app.state
+    if is_run_id(run_id) and await runs.delete_run(state.pool, run_id):
+        return Response(status_code=204)
+    run = await runs.get_run(state.pool, run_id) if is_run_id(run_id) else None
+    if run is None:
+        raise HTTPException(404, "run not found")
+    if run.status in FINISHED_STATUSES:
+        raise HTTPException(409, "run cleanup is still in progress")
+    raise HTTPException(409, "run is still cancelling" if run.status == "cancelling" else "cancel the run before deleting it")
 
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})

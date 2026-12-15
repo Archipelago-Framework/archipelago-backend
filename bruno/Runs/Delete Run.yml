@@ -1,0 +1,18 @@
+info:
+  name: Delete Run
+  type: http
+  seq: 12
+
+http:
+  method: DELETE
+  url: "{{base_url}}/runs/{{run_id}}"
+  headers:
+    - name: Accept
+      value: application/json
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true

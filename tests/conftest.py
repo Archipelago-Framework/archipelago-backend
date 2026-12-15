@@ -50,6 +50,7 @@ class FakeRunner:
     presets: httpx.Response = field(default_factory=lambda: httpx.Response(200, content=b'{"overrides": {}, "presets": []}'))
     on_start: Callable[[], None] | None = None
     calls: list[str] = field(default_factory=list)
+    started: dict[str, Any] | None = None
     health: httpx.Response | Exception = field(default_factory=lambda: httpx.Response(200, json={"status": "ok"}))
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -59,6 +60,7 @@ class FakeRunner:
         if request.url.path == "/presets":
             return self.presets
         if request.method == "POST" and request.url.path == "/runs":
+            self.started = json.loads(request.content)
             if self.on_start:
                 self.on_start()
             return _answer(self.start)
@@ -245,7 +247,12 @@ def parse_sse(text: str) -> list[tuple[str, str | None, Any]]:
     return events
 
 
+def split_logs(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return [e["data"] for e in entries if e["kind"] == "row"], [e["data"] for e in entries if e["kind"] == "event"]
+
+
 def without_elapsed(result_json: str | bytes) -> dict[str, Any]:
     result = json.loads(result_json)
     result["clustering"].pop("elapsed_seconds")
+    result["explainability"]["attractors"].pop("elapsed_seconds", None)
     return result
