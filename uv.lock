@@ -35,8 +35,8 @@ wheels = [
 
 [[package]]
 name = "archipelago"
-version = "0.6.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
+version = "0.6.1"
+source = { git = "https://github.com/Archipelago-Framework/archipelago#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
@@ -98,7 +98,7 @@ dev = [
 [[package]]
 name = "archipelago-kernels"
 version = "0.1.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago?subdirectory=rust#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
+source = { git = "https://github.com/Archipelago-Framework/archipelago?subdirectory=rust#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
 
 [[package]]
 name = "certifi"
