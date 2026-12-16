@@ -10,14 +10,17 @@ from redis.exceptions import ResponseError
 
 from app import __version__, runner
 from app.db import queries
+from app.logs import setup_logging
 from app.redis_names import GROUP, PENDING_RUNS
+from app.request_log import RequestLogMiddleware
 from app.routes import router
 from app.settings import load_settings
 from app.supervisor import cancel_all, start_supervisor
 
 REDIS_MAX_CONNECTIONS = 200
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+setup_logging("api")
+logger = logging.getLogger("app")
 
 settings = load_settings()
 
@@ -38,10 +41,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.redis = redis
     app.state.runner = client
 
-    for run_id in await queries.list_unexpired(pool):
+    unexpired = await queries.list_unexpired(pool)
+    for run_id in unexpired:
         start_supervisor(run_id, pool, redis, client)
+    logger.info("api started", extra={"version": __version__, "runner_url": settings.runner_url, "resumed_runs": len(unexpired)})
 
     yield
+
+    logger.info("api stopping")
 
     await cancel_all()
     await client.aclose()
@@ -51,4 +58,5 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 app = FastAPI(title="archipelago-backend", version=__version__, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(RequestLogMiddleware)
 app.include_router(router)

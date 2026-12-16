@@ -25,7 +25,8 @@ class RunnerUnavailable(Exception):
 
 
 def make_client(base_url: str) -> httpx.AsyncClient:
-    return httpx.AsyncClient(base_url=base_url, timeout=RUNNER_TIMEOUT_SECONDS)
+    # The runner's uvicorn closes idle connections after 5 s; dropping them first avoids reusing one as it closes.
+    return httpx.AsyncClient(base_url=base_url, timeout=RUNNER_TIMEOUT_SECONDS, limits=httpx.Limits(keepalive_expiry=3))
 
 
 async def _request(client: httpx.AsyncClient, method: str, path: str, **kwargs: Any) -> httpx.Response:

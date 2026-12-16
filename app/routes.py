@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app import __version__, runner
+from app import __version__, logs, runner
 from app.db import queries
 from app.ids import is_run_id, mint_run_id
 from app.models import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
@@ -67,7 +67,7 @@ async def get_presets(request: Request) -> Response:
     try:
         body = await runner.presets(request.app.state.runner)
     except RunnerUnavailable as e:
-        logger.warning("fetching presets failed: %s", e.detail)
+        logger.warning("runner unreachable", extra={"action": "presets", "reason": e.detail})
         raise HTTPException(502, str(e)) from e
     return Response(body, media_type="application/json")
 
@@ -77,6 +77,8 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
     state: Any = request.app.state
     redis: Redis = state.redis
     run = await queries.insert_run(state.pool, mint_run_id(), body)
+    logs.run_id.set(run.run_id)
+    logger.info("run created", extra={"run_name": run.run_name, "preset": run.preset, "stream": run.stream, "run_settings": run.run_settings})
     # Enqueue before starting the runner, so a crash in between leaves a waiting job that recovery cleans up.
     # The runner and the worker never create their streams (they write with NOMKSTREAM), so both are created here.
     async with redis.pipeline(transaction=True) as pipe:
@@ -92,22 +94,24 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
     try:
         started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)
     except RunnerRejected as e:
+        logger.warning("run rejected", extra={"reason": str(e)})
         await queries.set_failed(state.pool, run.run_id, "runner", str(e))
         # a worker may already hold the job, and the abort makes it let go
         await write_abort(redis, run.run_id, str(e))
         start_supervisor(run.run_id, state.pool, redis, state.runner, runner_done=True, abort_sent=True)
         raise HTTPException(422, str(e)) from e
     except RunnerUnavailable as e:
-        logger.warning("starting %s failed: %s", run.run_id, e.detail)
+        logger.warning("runner unreachable", extra={"action": "start", "reason": e.detail})
         await queries.set_failed(state.pool, run.run_id, "runner", str(e))
         await write_abort(redis, run.run_id, str(e))
         # the start may have reached the runner before the error, so the supervisor still polls and cancels it
         start_supervisor(run.run_id, state.pool, redis, state.runner, abort_sent=True)
         raise HTTPException(502, str(e)) from e
+    logger.info("run accepted", extra={"runner_state": started.state})
     if started.state == "running":
         await queries.advance_status(state.pool, run.run_id, "running")
         run = run.model_copy(update={"status": "running"})
-    start_supervisor(run.run_id, state.pool, redis, state.runner)
+    start_supervisor(run.run_id, state.pool, redis, state.runner, runner_state=started.state)
     return run
 
 
@@ -138,6 +142,7 @@ async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatu
     run = await queries.rename_run(request.app.state.pool, run_id, body.run_name) if is_run_id(run_id) else None
     if run is None:
         raise HTTPException(404, "This run doesn't exist.")
+    logger.info("run renamed", extra={"run_id": run_id, "run_name": run.run_name})
     return run
 
 
@@ -149,6 +154,7 @@ async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatu
 async def delete_run(run_id: str, request: Request) -> Response:
     state: Any = request.app.state
     if is_run_id(run_id) and await queries.delete_run(state.pool, run_id):
+        logger.info("run deleted", extra={"run_id": run_id})
         return Response(status_code=204)
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
@@ -169,6 +175,7 @@ async def cancel_run(run_id: str, request: Request, response: Response) -> RunSt
     if run.status in FINISHED_STATUSES:
         return run
     if run.status != "cancelling":
+        logger.info("run cancellation requested", extra={"run_id": run_id, "previous_status": run.status})
         await queries.set_cancelling(state.pool, run_id)
     updated = await queries.get_run(state.pool, run_id) or run
     if updated.status == "cancelling":
