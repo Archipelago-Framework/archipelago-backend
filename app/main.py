@@ -34,7 +34,9 @@ settings = load_settings()
 async def _cleanup_sessions(pool: AsyncConnectionPool) -> None:
     while True:
         try:
-            await auth.delete_expired_sessions(pool)
+            deleted = await auth.delete_expired_sessions(pool)
+            if deleted:
+                logger.info("expired sessions deleted", extra={"sessions": deleted})
         except Exception:
             logger.exception("expired session cleanup failed")
         await asyncio.sleep(SESSION_CLEANUP_SECONDS)
@@ -78,8 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     cleanup = asyncio.create_task(_cleanup_sessions(pool), name="session-cleanup")
     try:
         yield
-        logger.info("api stopping")
     finally:
+        logger.info("api stopping")
         cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup

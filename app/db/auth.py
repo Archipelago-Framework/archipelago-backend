@@ -101,11 +101,17 @@ async def refresh_session(pool: AsyncConnectionPool, refresh_token_hash: bytes, 
 
 
 # Deletes by the session's id, found before any wait, so a logout racing a refresh still ends the session the refresh rotated.
-async def delete_session(pool: AsyncConnectionPool, refresh_token_hash: bytes) -> None:
+async def delete_session(pool: AsyncConnectionPool, refresh_token_hash: bytes) -> UUID | None:
     async with pool.connection() as conn:
-        await conn.execute("DELETE FROM auth_sessions WHERE id = (SELECT id FROM auth_sessions WHERE refresh_token_hash = %s)", (refresh_token_hash,))
+        cur = await conn.execute(
+            "DELETE FROM auth_sessions WHERE id = (SELECT id FROM auth_sessions WHERE refresh_token_hash = %s) RETURNING user_id",
+            (refresh_token_hash,),
+        )
+        row = await cur.fetchone()
+    return row["user_id"] if row else None
 
 
-async def delete_expired_sessions(pool: AsyncConnectionPool) -> None:
+async def delete_expired_sessions(pool: AsyncConnectionPool) -> int:
     async with pool.connection() as conn:
-        await conn.execute("DELETE FROM auth_sessions WHERE refresh_expires_at <= now()")
+        cur = await conn.execute("DELETE FROM auth_sessions WHERE refresh_expires_at <= now()")
+    return cur.rowcount

@@ -75,6 +75,7 @@ async def cancel_all() -> None:
 
 async def _supervise(state: _RunState) -> None:
     logs.request_id.set(None)
+    logs.user_id.set(None)
     logs.run_id.set(state.run_id)
     logger.info("supervisor started", extra={"runner_done": state.runner_done, "abort_sent": state.abort_sent})
     archive = RunLogArchive(state.run_id, state.pool, state.redis)

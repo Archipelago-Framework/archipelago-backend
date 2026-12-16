@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -20,6 +21,7 @@ SESSION_CHECK_SECONDS = 10  # A logout ends open streams within the limit
 STREAM_ID = re.compile(r"^\d+-\d+$")
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _sse(event: str, data: bytes, event_id: bytes | None = None) -> bytes:
@@ -50,6 +52,7 @@ async def run_events(run_id: str, request: Request, session: CurrentSession) -> 
             response = await redis.xread({key: after}, block=SSE_BLOCK_MS)
             if time.monotonic() - last_session_check >= SESSION_CHECK_SECONDS:
                 if not await auth_db.is_session_active(state.pool, session.id):
+                    logger.info("event stream ended", extra={"run_id": run_id, "reason": "session ended"})
                     yield _sse("auth_required", b'{"detail":"Authentication required"}')
                     return
                 last_session_check = time.monotonic()
