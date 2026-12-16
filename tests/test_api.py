@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+import anyio
 import httpx
 import psycopg
 import pytest
@@ -19,6 +20,7 @@ from app.db import runs
 from app.main import app
 from app.models.runs import CreateRun, RunStatus, Status
 from app.redis_names import FINAL, clustered_key
+from app.routes import events as events_route
 from app.worker import __main__ as worker_main
 from tests.conftest import TEST_USER_ID, FakeRunner, parse_sse, push_logs
 
@@ -461,6 +463,68 @@ async def test_events_give_the_error_not_a_final_for_a_run_that_already_failed(a
     events = parse_sse((await api.get(f"/runs/{RUN_ID}/events")).text)
 
     assert events == [("status", None, {"status": "failed"}), ("error", None, {"phase": "clustering", "message": "boom"})]
+
+
+async def test_events_forward_worker_statuses_and_never_move_back(api: httpx.AsyncClient, sync_redis: redis.Redis) -> None:
+    await seed_run("running")
+    key = f"run:{RUN_ID}:clustered"
+    sync_redis.xadd(key, {"status": "clustering"})
+    update = sync_redis.xadd(key, {"covers": "1-0", "update": '{"n": 1}'}).decode()
+    sync_redis.xadd(key, {"status": "analysing"})
+    sync_redis.xadd(key, {"status": "clustering"})
+    final = sync_redis.xadd(key, {"final": '{"n": 2}'}).decode()
+
+    events = parse_sse((await api.get(f"/runs/{RUN_ID}/events")).text)
+
+    assert events == [
+        ("status", None, {"status": "running"}),
+        ("status", None, {"status": "clustering"}),
+        ("update", update, {"n": 1}),
+        ("status", None, {"status": "analysing"}),
+        ("final", final, {"n": 2}),
+    ]
+
+
+async def test_events_read_the_run_once_per_pass(api: httpx.AsyncClient, sync_redis: redis.Redis, monkeypatch: pytest.MonkeyPatch) -> None:
+    await seed_run()
+    await runs.save_result(app.state.pool, RUN_ID, gzip.compress(b"{}"))
+    sync_redis.xadd(f"run:{RUN_ID}:clustered", {"covers": "1-0", "update": '{"n": 1}'})
+    monkeypatch.setattr(events_route, "SSE_BLOCK_MS", 50)
+    calls = {"get_run": 0, "xread": 0}
+    get_run, xread = runs.get_owned_run, app.state.redis.xread
+
+    async def counted_get_run(*args: Any) -> Any:
+        calls["get_run"] += 1
+        return await get_run(*args)
+
+    async def counted_xread(*args: Any, **kwargs: Any) -> Any:
+        calls["xread"] += 1
+        return await xread(*args, **kwargs)
+
+    monkeypatch.setattr(runs, "get_owned_run", counted_get_run)
+    monkeypatch.setattr(app.state.redis, "xread", counted_xread)
+
+    events = parse_sse((await api.get(f"/runs/{RUN_ID}/events")).text)
+
+    assert [event for event, _, _ in events] == ["status", "update"]
+    # One read to open the stream, then one per pass.
+    assert calls["get_run"] == calls["xread"] + 1
+
+
+async def test_a_read_in_progress_finishes_when_the_stream_is_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    finished = anyio.Event()
+
+    async def slow_get_run(*args: Any) -> None:
+        await anyio.sleep(0.2)
+        finished.set()
+
+    monkeypatch.setattr(runs, "get_owned_run", slow_get_run)
+    async with anyio.create_task_group() as group:
+        group.start_soon(events_route._read_run, None, RUN_ID, TEST_USER_ID)
+        await anyio.sleep(0.05)
+        group.cancel_scope.cancel()
+
+    assert finished.is_set()
 
 
 async def test_events_of_a_done_run_with_expired_streams_say_done(api: httpx.AsyncClient) -> None:

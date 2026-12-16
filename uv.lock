@@ -40,13 +40,18 @@ wheels = [
 
 [[package]]
 name = "archipelago"
-version = "0.6.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
+version = "0.6.1"
+source = { git = "https://github.com/Archipelago-Framework/archipelago#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "scikit-learn" },
     { name = "scipy" },
+]
+
+[package.optional-dependencies]
+kernels = [
+    { name = "archipelago-kernels" },
 ]
 
 [[package]]
@@ -65,6 +70,11 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 
+[package.optional-dependencies]
+kernels = [
+    { name = "archipelago", extra = ["kernels"] },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "pre-commit" },
@@ -75,6 +85,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "archipelago", git = "https://github.com/Archipelago-Framework/archipelago" },
+    { name = "archipelago", extras = ["kernels"], marker = "extra == 'kernels'", git = "https://github.com/Archipelago-Framework/archipelago" },
     { name = "email-validator", specifier = ">=2.0" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
@@ -84,6 +95,7 @@ requires-dist = [
     { name = "redis", specifier = ">=5.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
 ]
+provides-extras = ["kernels"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -91,6 +103,11 @@ dev = [
     { name = "pytest", specifier = ">=9.1" },
     { name = "ruff", specifier = "==0.17.2" },
 ]
+
+[[package]]
+name = "archipelago-kernels"
+version = "0.1.0"
+source = { git = "https://github.com/Archipelago-Framework/archipelago?subdirectory=rust#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
 
 [[package]]
 name = "argon2-cffi"
