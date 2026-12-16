@@ -12,8 +12,8 @@ from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 
 from app import logs, runner
-from app.db import queries
-from app.models import Phase, Status
+from app.db import runs
+from app.models.runs import Phase, Status
 from app.redis_names import ABORT, DATA, ERROR, FINAL, JOB_RUN_ID, KIND, PENDING_RUNS, PHASE, STATUS, clustered_key, runner_logs_key
 from app.runner import RunnerUnavailable
 from app.runner_log_archive import RunLogArchive
@@ -75,6 +75,7 @@ async def cancel_all() -> None:
 
 async def _supervise(state: _RunState) -> None:
     logs.request_id.set(None)
+    logs.user_id.set(None)
     logs.run_id.set(state.run_id)
     logger.info("supervisor started", extra={"runner_done": state.runner_done, "abort_sent": state.abort_sent})
     archive = RunLogArchive(state.run_id, state.pool, state.redis)
@@ -94,10 +95,10 @@ async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
             if not state.runner_done and time.monotonic() - state.last_poll >= POLL_SECONDS:
                 await _poll_runner(state)
 
-            run = await queries.get_run(state.pool, state.run_id)
+            run = await runs.get_run(state.pool, state.run_id)
             if run is None:
                 return
-            # a done run's result is saved, even if its streams expired before the API last stopped
+            # A done run's result is saved, even if its streams expired before the API last stopped
             if run.status == "done":
                 state.worker_done = True
             if run.status in ("failed", "cancelling"):
@@ -107,19 +108,19 @@ async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
             if state.worker_done and not await _has_worker_job(state.redis, state.run_id) and (run.status != "done" or await archive.caught_up()):
                 await state.redis.expire(runner_logs_key(state.run_id), STREAM_TTL_SECONDS)
                 await state.redis.expire(clustered_key(state.run_id), STREAM_TTL_SECONDS)
-                await queries.finish_cleanup(state.pool, state.run_id)
+                await runs.finish_cleanup(state.pool, state.run_id)
                 logger.info("run finished", extra={"status": run.status, "expire_seconds": STREAM_TTL_SECONDS})
                 return
             errors = 0
         except asyncio.CancelledError:
             raise
         except Exception:
-            # a short Redis or Postgres outage only fails the run if it outlasts a few retries
+            # A short Redis or Postgres outage only fails the run if it outlasts a few retries
             errors += 1
             logger.exception("supervisor failed", extra={"errors_in_a_row": errors, "max_errors": MAX_ERRORS})
             if errors >= MAX_ERRORS:
                 try:
-                    await queries.set_failed(state.pool, state.run_id, "internal", "Run tracking stopped after repeated database or Redis errors.")
+                    await runs.set_failed(state.pool, state.run_id, "internal", "Run tracking stopped after repeated database or Redis errors.")
                     logger.error("run failed", extra={"reason": "repeated supervisor errors"})
                 except Exception:
                     logger.exception("run failure not saved")
@@ -127,28 +128,28 @@ async def _monitor_run(state: _RunState, archive: RunLogArchive) -> None:
 
 
 async def _read_clustered(state: _RunState) -> None:
-    # blocks up to 2 s, which also paces the supervisor loop
+    # Blocks up to 2 s, which also paces the supervisor loop
     response = await state.redis.xread({clustered_key(state.run_id): state.last_id}, block=2000)
     for _, entries in response:
         for entry_id, fields in entries:
             if FINAL in fields:
-                run = await queries.get_run(state.pool, state.run_id)
+                run = await runs.get_run(state.pool, state.run_id)
                 if run is not None and run.status != "cancelling":
                     body = await asyncio.to_thread(gzip.compress, fields[FINAL])
-                    await queries.save_result(state.pool, state.run_id, body)
+                    await runs.save_result(state.pool, state.run_id, body)
                     logger.info("result saved", extra={"bytes": len(fields[FINAL]), "compressed_bytes": len(body)})
                 else:
                     logger.info("result dropped", extra={"reason": "run is cancelling"})
                 state.worker_done = True
             elif STATUS in fields:
                 at = datetime.fromtimestamp(int(entry_id.split(b"-")[0]) / 1000, UTC)
-                await queries.advance_status(state.pool, state.run_id, cast(Status, fields[STATUS].decode()), at)
+                await runs.advance_status(state.pool, state.run_id, cast(Status, fields[STATUS].decode()), at)
                 logger.debug("status saved", extra={"status": fields[STATUS].decode()})
             elif PHASE in fields and ERROR in fields:
-                await queries.set_failed(state.pool, state.run_id, cast(Phase, fields[PHASE].decode()), fields[ERROR].decode())
+                await runs.set_failed(state.pool, state.run_id, cast(Phase, fields[PHASE].decode()), fields[ERROR].decode())
                 logger.warning("run failed", extra={"phase": fields[PHASE].decode(), "reason": fields[ERROR].decode()})
                 state.worker_done = True
-            # only past an entry once it's handled, so a failed save is read and retried next loop
+            # Only past an entry once it's handled, so a failed save is read and retried next loop
             state.last_id = entry_id.decode()
 
 
@@ -163,7 +164,7 @@ async def _poll_runner(state: _RunState) -> None:
             "runner unreachable", extra={"action": "poll", "reason": e.detail, "failing_for_seconds": round(now - state.first_failed_poll, 1)}
         )
         if now - state.first_failed_poll >= RUNNER_MIA_SECONDS:
-            await queries.set_failed(state.pool, state.run_id, "runner", "Runner unreachable: status checks kept failing.")
+            await runs.set_failed(state.pool, state.run_id, "runner", "Runner unreachable: status checks kept failing.")
             logger.error("run failed", extra={"reason": "runner unreachable", "after_seconds": RUNNER_MIA_SECONDS})
             state.runner_done = True
         return
@@ -178,18 +179,18 @@ async def _poll_runner(state: _RunState) -> None:
             extra={"runner_state": polled.state, "reason": polled.error},
         )
     if polled.state == "running":
-        await queries.advance_status(state.pool, state.run_id, "running")
+        await runs.advance_status(state.pool, state.run_id, "running")
     elif polled.state == "finished":
         state.runner_done = True
     elif polled.state == "failed":
         state.runner_done = True
-        await queries.set_failed(state.pool, state.run_id, "runner", polled.error or "Runner reported the run as failed without an error message.")
+        await runs.set_failed(state.pool, state.run_id, "runner", polled.error or "Runner reported the run as failed without an error message.")
     elif polled.state == "cancelled":
         state.runner_done = True
-        await queries.set_cancelling(state.pool, state.run_id)
+        await runs.set_cancelling(state.pool, state.run_id)
     elif polled.state == "unknown":
         state.runner_done = True
-        await queries.set_failed(state.pool, state.run_id, "runner", "Runner has no record of this run, most likely because it restarted.")
+        await runs.set_failed(state.pool, state.run_id, "runner", "Runner has no record of this run, most likely because it restarted.")
 
 
 # The worker is told through an abort entry and answers with an error entry; cleanup waits for it.
