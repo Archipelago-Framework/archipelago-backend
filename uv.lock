@@ -36,7 +36,7 @@ wheels = [
 [[package]]
 name = "archipelago"
 version = "0.6.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#6b769608305b9e66dc894d369ad1e6e8ff4e6285" }
+source = { git = "https://github.com/Archipelago-Framework/archipelago#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
