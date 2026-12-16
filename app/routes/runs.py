@@ -151,9 +151,12 @@ async def delete_run(run_id: str, request: Request, session: CsrfSession) -> Res
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})
 async def cancel_run(run_id: str, request: Request, response: Response, session: CsrfSession) -> RunStatus:
-    run = await runs.request_run_cancellation(request.app.state.pool, run_id, session.user_id) if is_run_id(run_id) else None
-    if run is None:
+    found = await runs.cancel_owned_run(request.app.state.pool, run_id, session.user_id) if is_run_id(run_id) else None
+    if found is None:
         raise HTTPException(404, "This run doesn't exist.")
+    run, previous_status = found
+    if previous_status is not None:
+        logger.info("run cancellation requested", extra={"run_id": run_id, "previous_status": previous_status})
     if run.status == "cancelling":
         response.status_code = 202
     return run

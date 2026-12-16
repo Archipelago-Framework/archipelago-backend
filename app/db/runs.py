@@ -131,15 +131,19 @@ async def set_cancelling(pool: AsyncConnectionPool, run_id: str) -> None:
         )
 
 
-async def request_run_cancellation(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> RunStatus | None:
-    async with pool.connection() as conn:
-        await conn.execute(
-            "UPDATE runs SET status = 'cancelling', updated_at = now() WHERE run_id = %s AND user_id = %s AND status = ANY(%s)",
-            (run_id, user_id, PROGRESS_STATUSES),
-        )
-        cur = await conn.execute("SELECT * FROM runs WHERE run_id = %s AND user_id = %s", (run_id, user_id))
+# Also returns the status the run was cancelled from, or None when it was already cancelling or finished.
+async def cancel_owned_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> tuple[RunStatus, Status | None] | None:
+    async with pool.connection() as conn, conn.transaction():
+        cur = await conn.execute("SELECT * FROM runs WHERE run_id = %s AND user_id = %s FOR UPDATE", (run_id, user_id))
         row = await cur.fetchone()
-    return _to_run_status(row) if row else None
+        if row is None:
+            return None
+        if row["status"] not in PROGRESS_STATUSES:
+            return _to_run_status(row), None
+        cur = await conn.execute("UPDATE runs SET status = 'cancelling', updated_at = now() WHERE run_id = %s RETURNING *", (run_id,))
+        cancelled = await cur.fetchone()
+    assert cancelled is not None
+    return _to_run_status(cancelled), row["status"]
 
 
 async def save_result(pool: AsyncConnectionPool, run_id: str, body: bytes) -> None:

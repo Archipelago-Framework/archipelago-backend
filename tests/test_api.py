@@ -17,7 +17,7 @@ from psycopg_pool import AsyncConnectionPool
 from app import runner as runner_client
 from app.db import runs
 from app.main import app
-from app.models.runs import CreateRun, RunStatus
+from app.models.runs import CreateRun, RunStatus, Status
 from app.redis_names import FINAL, clustered_key
 from app.worker import __main__ as worker_main
 from tests.conftest import TEST_USER_ID, FakeRunner, parse_sse, push_logs
@@ -511,13 +511,13 @@ async def test_cancel_records_the_request_without_waiting_for_the_runner(api: ht
 # A result saved before the cancellation request wins the state transition.
 async def test_cancel_that_loses_to_the_result_returns_the_done_run(api: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     await seed_run("running")
-    request_run_cancellation = runs.request_run_cancellation
+    cancel_owned_run = runs.cancel_owned_run
 
-    async def result_saved_first(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> RunStatus | None:
+    async def result_saved_first(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> tuple[RunStatus, Status | None] | None:
         await runs.save_result(pool, run_id, b"result")
-        return await request_run_cancellation(pool, run_id, user_id)
+        return await cancel_owned_run(pool, run_id, user_id)
 
-    monkeypatch.setattr(runs, "request_run_cancellation", result_saved_first)
+    monkeypatch.setattr(runs, "cancel_owned_run", result_saved_first)
 
     response = await api.post(f"/runs/{RUN_ID}/cancel")
 
