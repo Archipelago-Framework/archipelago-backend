@@ -44,7 +44,7 @@ async def test_run_routes_need_a_session(browser: httpx.AsyncClient, runner: Fak
     body = BODY if path == "/runs" else RENAME if method == "PATCH" else None
     response = await browser.request(method, path.format(id=mint_run_id()), json=body, headers={"Origin": ORIGIN})
 
-    assert response.status_code == 401 and response.json() == {"detail": "Authentication required"}
+    assert response.status_code == 401 and response.json() == {"detail": "You're not logged in, or your session has expired. Log in to continue."}
     assert runner.calls == []
 
 
@@ -141,7 +141,7 @@ async def test_a_live_stream_ends_when_its_session_logs_out(
     assert events == [
         ("status", None, {"status": "queued"}),
         ("update", entry, {"n": 1}),
-        ("auth_required", None, {"detail": "Authentication required"}),
+        ("auth_required", None, {"detail": "You're not logged in, or your session has expired. Log in to continue."}),
     ]
 
 

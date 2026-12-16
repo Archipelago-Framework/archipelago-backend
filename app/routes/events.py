@@ -53,7 +53,9 @@ async def run_events(run_id: str, request: Request, session: CurrentSession) -> 
             if time.monotonic() - last_session_check >= SESSION_CHECK_SECONDS:
                 if not await auth_db.is_session_active(state.pool, session.id):
                     logger.info("event stream ended", extra={"run_id": run_id, "reason": "session ended"})
-                    yield _sse("auth_required", b'{"detail":"Authentication required"}')
+                    yield _sse(
+                        "auth_required", json.dumps({"detail": "You're not logged in, or your session has expired. Log in to continue."}).encode()
+                    )
                     return
                 last_session_check = time.monotonic()
             current = await runs.get_owned_run(state.pool, run_id, session.user_id)

@@ -60,7 +60,7 @@ async def test_an_email_registers_once_whatever_its_case(browser: httpx.AsyncCli
 
     response = await browser.post("/auth/register", json={**REGISTRATION, "email": "RESEARCHER@example.com"}, headers={"Origin": ORIGIN})
 
-    assert response.status_code == 409 and response.json() == {"detail": "Email already registered"}
+    assert response.status_code == 409 and response.json() == {"detail": "An account with this email already exists. Log in instead."}
 
 
 async def test_login_checks_the_password_and_replaces_the_browsers_session(browser: httpx.AsyncClient) -> None:
@@ -69,7 +69,7 @@ async def test_login_checks_the_password_and_replaces_the_browsers_session(brows
 
     for credentials in ({**LOGIN, "password_digest": wrong}, {**LOGIN, "email": "nobody@example.com"}):
         rejected = await browser.post("/auth/login", json=credentials, headers={"Origin": ORIGIN})
-        assert rejected.status_code == 401 and rejected.json() == {"detail": "Invalid email or password"}
+        assert rejected.status_code == 401 and rejected.json() == {"detail": "The email or password is incorrect."}
     second = await browser.post("/auth/login", json=LOGIN, headers={"Origin": ORIGIN})
 
     assert second.status_code == 200 and second.json()["user"] == first.json()["user"]
@@ -107,7 +107,7 @@ async def test_auth_posts_need_our_origin(browser: httpx.AsyncClient, endpoint: 
 
     response = await browser.post(f"/auth/{endpoint}", json=body, headers=headers)
 
-    assert response.status_code == 403 and response.json() == {"detail": "Untrusted origin"}
+    assert response.status_code == 403 and response.json() == {"detail": "We couldn't verify where this request came from, so it was blocked."}
     assert (await browser.get("/auth/me", headers=cookie_headers(session))).status_code == 200
 
 
@@ -136,7 +136,7 @@ async def test_refresh_never_outlives_the_deadline(browser: httpx.AsyncClient) -
     past = await browser.post("/auth/refresh", headers=cookie_headers(near))
 
     assert near.status_code == 200 and near.json()["access_expires_at"] == near.json()["refresh_expires_at"]
-    assert past.status_code == 401 and past.json() == {"detail": "Invalid or expired refresh token"}
+    assert past.status_code == 401 and past.json() == {"detail": "Your session has expired. Log in again."}
 
 
 async def test_an_expired_access_token_needs_a_refresh(browser: httpx.AsyncClient) -> None:

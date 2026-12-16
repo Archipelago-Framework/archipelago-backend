@@ -48,7 +48,7 @@ async def register(body: RegisterRequest, request: Request, response: Response) 
     user = await auth_db.create_user(request.app.state.pool, body.email, password_hash, body.full_name, body.institution)
     if user is None:
         logger.info("registration refused", extra={"reason": "email already registered"})
-        raise HTTPException(409, "Email already registered")
+        raise HTTPException(409, "An account with this email already exists. Log in instead.")
     session = await _start_session(request, response, user)
     logger.info("user registered")
     return session
@@ -67,7 +67,7 @@ async def login(body: LoginRequest, request: Request, response: Response) -> Ses
         logger.warning("login failed", extra={"reason": "wrong password"})
     else:
         logger.warning("login failed", extra={"reason": "unknown email"})
-    raise HTTPException(401, "Invalid email or password")
+    raise HTTPException(401, "The email or password is incorrect.")
 
 
 @router.get("/me")
@@ -83,7 +83,7 @@ async def refresh_session(request: Request, response: Response) -> SessionRespon
     session = await auth_db.refresh_session(state.pool, hash_token(token), hash_token(access), hash_token(refresh)) if token else None
     if session is None:
         logger.info("session refresh refused", extra={"reason": "refresh token missing, expired or already used"})
-        raise HTTPException(401, "Invalid or expired refresh token")
+        raise HTTPException(401, "Your session has expired. Log in again.")
     logs.user_id.set(str(session.user_id))
     logger.debug("session refreshed")
     _set_cookies(response, state.settings.cookie_secure, session, access, refresh)
