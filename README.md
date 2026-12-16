@@ -37,6 +37,12 @@ This is the backend for Archipelago. It starts runs on the runner service, hands
    docker compose up -d --build
    ```
 
+   To build with archipelago module's optional **Rust Kernels**:
+
+   ```bash
+   ARCHIPELAGO_KERNELS=true docker compose up -d --build
+   ```
+
    To also start the Drizzle Gateway and RedisInsight viewers:
 
    ```bash
