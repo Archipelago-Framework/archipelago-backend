@@ -18,9 +18,13 @@ from fastapi import FastAPI
 # The tests wipe both stores, so they only run against the ones named for them, never a dev .env
 os.environ["ARCHIPELAGO_DATABASE_URL"] = os.environ["ARCHIPELAGO_TEST_DATABASE_URL"]
 os.environ["ARCHIPELAGO_REDIS_URL"] = os.environ["ARCHIPELAGO_TEST_REDIS_URL"]
+
 os.environ["ARCHIPELAGO_RUNNER_URL"] = "http://runner"
 os.environ["ARCHIPELAGO_CORS_ORIGIN"] = "http://localhost:5173"
 os.environ["ARCHIPELAGO_COOKIE_SECURE"] = "false"
+
+# Importing the app opens its log file, and compose leaves ./logs owned by root.
+os.environ.setdefault("ARCHIPELAGO_LOG_FILE", os.devnull)
 
 from app import runner as runner_client
 from app.auth import ACCESS_COOKIE, REFRESH_COOKIE, hash_token, mint_token
