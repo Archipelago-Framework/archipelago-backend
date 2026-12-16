@@ -8,8 +8,9 @@ import re
 import time
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
+import anyio
 import psycopg
 from archipelago import Result
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -20,8 +21,8 @@ from redis.exceptions import RedisError
 from app import __version__, logs, runner
 from app.db import queries
 from app.ids import is_run_id, mint_run_id
-from app.models import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
-from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, UPDATE, clustered_key, runner_logs_key
+from app.models import FINISHED_STATUSES, PROGRESS_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
+from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, STATUS, UPDATE, clustered_key, runner_logs_key
 from app.runner import RunnerRejected, RunnerUnavailable
 from app.supervisor import start_supervisor, write_abort
 
@@ -33,6 +34,22 @@ STREAM_ID = re.compile(r"^\d+-\d+$")
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+# A browser leaving cancels its stream wherever it is; shielded, a read already started finishes and returns its connection cleanly.
+async def _read_run(pool: Any, run_id: str) -> RunStatus | None:
+    with anyio.CancelScope(shield=True):
+        return await queries.get_run(pool, run_id)
+
+
+# Whether a stream at status `old` should report `new`: progress only moves forward, and only cancelling can still end as cancelled.
+def _advances(old: Status, new: Status) -> bool:
+    if new == old or old in FINISHED_STATUSES:
+        return False
+    if old == "cancelling":
+        return new == "cancelled"
+    order: list[Status] = [*PROGRESS_STATUSES, "done"]
+    return old not in order or new not in order or order.index(new) > order.index(old)
 
 
 def _sse(event: str, data: bytes, event_id: bytes | None = None) -> bytes:
@@ -202,7 +219,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
             return
         while not await request.is_disconnected():
             response = await redis.xread({key: after}, block=SSE_BLOCK_MS)
-            current = await queries.get_run(state.pool, run_id)
+            current = await _read_run(state.pool, run_id)
             if current is None:
                 return
             if current.status in ("cancelling", "cancelled"):
@@ -226,8 +243,14 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                         continue
                     if UPDATE in fields:
                         yield _sse("update", fields[UPDATE], entry_id)
+                    elif STATUS in fields:
+                        reported = cast(Status, fields[STATUS].decode())
+                        if _advances(status, reported):
+                            status = reported
+                            last_output = time.monotonic()
+                            yield _sse("status", json.dumps({"status": status}).encode())
                     elif FINAL in fields or (PHASE in fields and ERROR in fields):
-                        current = await queries.get_run(state.pool, run_id)
+                        current = await _read_run(state.pool, run_id)
                         if current is None:
                             return
                         # Cancellation acknowledgements and late results do not end an unfinished cancellation.
@@ -248,12 +271,10 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                         yield _sse("final", fields[FINAL], entry_id)
                         return
 
-            current = await queries.get_run(state.pool, run_id)
-            if current is None:
-                return
-            if response or current.status != status:
+            moved = _advances(status, current.status)
+            if response or moved:
                 last_output = time.monotonic()
-            if current.status != status:
+            if moved:
                 status = current.status
                 yield _sse("status", json.dumps({"status": status}).encode())
             # only once the stream is idle, so entries already written go out before the run is reported failed, cancelled or done
