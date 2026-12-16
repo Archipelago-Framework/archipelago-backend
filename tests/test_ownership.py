@@ -102,7 +102,7 @@ async def test_other_users_runs_are_not_found(browser: httpx.AsyncClient, runner
     for method, path in (("GET", ""), ("GET", "/result"), ("GET", "/events"), ("POST", "/cancel"), ("PATCH", ""), ("DELETE", "")):
         body = RENAME if method == "PATCH" else None
         response = await browser.request(method, f"/runs/{run_id}{path}", json=body, headers=csrf_headers(outsider))
-        assert response.status_code == 404 and response.json() == {"detail": "Run not found"}
+        assert response.status_code == 404 and response.json() == {"detail": "This run doesn't exist."}
     run = await runs.get_run(app.state.pool, run_id)
     assert run is not None and run.status == "done" and run.run_name == BODY["run_name"] and runner.calls == []
     assert (await browser.get(f"/runs/{run_id}/result", headers=cookie_headers(owner))).json() == {"graph": {}}

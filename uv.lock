@@ -40,12 +40,13 @@ wheels = [
 
 [[package]]
 name = "archipelago"
-version = "0.3.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#ce2cbf0ba4f86ad48da28f0d0d2c891197f819cf" }
+version = "0.6.0"
+source = { git = "https://github.com/Archipelago-Framework/archipelago#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "scikit-learn" },
+    { name = "scipy" },
 ]
 
 [[package]]

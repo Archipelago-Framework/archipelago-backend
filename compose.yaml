@@ -32,6 +32,8 @@ services:
       ARCHIPELAGO_RUNNER_URL: ${ARCHIPELAGO_RUNNER_URL:?}
       ARCHIPELAGO_CORS_ORIGIN: ${ARCHIPELAGO_CORS_ORIGIN:?}
       ARCHIPELAGO_COOKIE_SECURE: ${ARCHIPELAGO_COOKIE_SECURE:-true}
+      ARCHIPELAGO_LOG_LEVEL: ${ARCHIPELAGO_LOG_LEVEL:-info}
+    volumes: ["./logs:/srv/logs"]
     ports: ["8000:8000"]
     depends_on:
       db: {condition: service_healthy}
@@ -42,6 +44,8 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       ARCHIPELAGO_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      ARCHIPELAGO_LOG_LEVEL: ${ARCHIPELAGO_LOG_LEVEL:-info}
+    volumes: ["./logs:/srv/logs"]
     depends_on:
       redis: {condition: service_healthy}
     deploy: {replicas: 2}

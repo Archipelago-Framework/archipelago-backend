@@ -2,6 +2,7 @@ import asyncio
 import base64
 import gzip
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -9,18 +10,19 @@ from archipelago import Result
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from redis.asyncio import Redis
 
-from app import runner
+from app import logs, runner
 from app.auth import CsrfSession, CurrentSession, require_session
 from app.db import runs
 from app.ids import is_run_id, mint_run_id
 from app.models.runs import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
-from app.redis_names import JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS
+from app.redis_names import JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, clustered_key, runner_logs_key
 from app.runner import RunnerRejected, RunnerUnavailable
 from app.supervisor import start_supervisor, write_abort
 
 RUNS_PAGE_SIZE = 20
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _decode_cursor(cursor: str) -> tuple[datetime, str]:
@@ -34,7 +36,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
             raise ValueError
         return created_at, value["run_id"]
     except (ValueError, TypeError, KeyError) as e:
-        raise HTTPException(422, "Invalid cursor") from e
+        raise HTTPException(422, "This page link is invalid.") from e
 
 
 def _encode_cursor(run: RunStatus) -> str:
@@ -47,6 +49,7 @@ async def get_presets(request: Request) -> Response:
     try:
         body = await runner.presets(request.app.state.runner)
     except RunnerUnavailable as e:
+        logger.warning("runner unreachable", extra={"action": "presets", "reason": e.detail})
         raise HTTPException(502, str(e)) from e
     return Response(body, media_type="application/json")
 
@@ -56,29 +59,41 @@ async def create_run(body: CreateRun, request: Request, session: CsrfSession) ->
     state: Any = request.app.state
     redis: Redis = state.redis
     run = await runs.insert_run(state.pool, mint_run_id(), session.user_id, body)
-    # Enqueue first: if the API dies before the start, recovery cleans up a waiting job, not an EA whose logs never expire
-    await redis.xadd(
-        PENDING_RUNS,
-        {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
-    )
+    logs.run_id.set(run.run_id)
+    logger.info("run created", extra={"run_name": run.run_name, "preset": run.preset, "stream": run.stream, "run_settings": run.run_settings})
+    # Enqueue before starting the runner, so a crash in between leaves a waiting job that recovery cleans up.
+    # The runner and the worker never create their streams (they write with NOMKSTREAM), so both are created here.
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.xadd(
+            PENDING_RUNS,
+            {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
+        )
+        pipe.xgroup_create(runner_logs_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(runner_logs_key(run.run_id), "created")
+        pipe.xgroup_create(clustered_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(clustered_key(run.run_id), "created")
+        await pipe.execute()
     try:
         started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)
     except RunnerRejected as e:
+        logger.warning("run rejected", extra={"reason": str(e)})
         await runs.set_failed(state.pool, run.run_id, "runner", str(e))
         # A worker may already hold the job, and the abort makes it let go
         await write_abort(redis, run.run_id, str(e))
         start_supervisor(run.run_id, state.pool, redis, state.runner, runner_done=True, abort_sent=True)
         raise HTTPException(422, str(e)) from e
     except RunnerUnavailable as e:
+        logger.warning("runner unreachable", extra={"action": "start", "reason": e.detail})
         await runs.set_failed(state.pool, run.run_id, "runner", str(e))
         await write_abort(redis, run.run_id, str(e))
         # The start may have reached the runner before the error, so the supervisor still polls and cancels it
         start_supervisor(run.run_id, state.pool, redis, state.runner, abort_sent=True)
         raise HTTPException(502, str(e)) from e
+    logger.info("run accepted", extra={"runner_state": started.state})
     if started.state == "running":
         await runs.advance_status(state.pool, run.run_id, "running")
         run = run.model_copy(update={"status": "running"})
-    start_supervisor(run.run_id, state.pool, redis, state.runner)
+    start_supervisor(run.run_id, state.pool, redis, state.runner, runner_state=started.state)
     return run
 
 
@@ -101,7 +116,7 @@ async def list_runs(
 async def get_run(run_id: str, request: Request, session: CurrentSession) -> RunStatus:
     run = await runs.get_owned_run(request.app.state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     return run
 
 
@@ -109,7 +124,8 @@ async def get_run(run_id: str, request: Request, session: CurrentSession) -> Run
 async def rename_run(run_id: str, body: RenameRun, request: Request, session: CsrfSession) -> RunStatus:
     run = await runs.rename_run(request.app.state.pool, run_id, session.user_id, body.run_name) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
+    logger.info("run renamed", extra={"run_id": run_id, "run_name": run.run_name})
     return run
 
 
@@ -121,20 +137,23 @@ async def rename_run(run_id: str, body: RenameRun, request: Request, session: Cs
 async def delete_run(run_id: str, request: Request, session: CsrfSession) -> Response:
     state: Any = request.app.state
     if is_run_id(run_id) and await runs.delete_run(state.pool, run_id, session.user_id):
+        logger.info("run deleted", extra={"run_id": run_id})
         return Response(status_code=204)
     run = await runs.get_owned_run(state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status in FINISHED_STATUSES:
-        raise HTTPException(409, "Run cleanup is still in progress")
-    raise HTTPException(409, "Run is still cancelling" if run.status == "cancelling" else "Cancel the run before deleting it")
+        raise HTTPException(409, "This run is still being cleaned up. Try again in a moment.")
+    raise HTTPException(
+        409, "This run is still cancelling. Try again in a moment." if run.status == "cancelling" else "Cancel the run before deleting it."
+    )
 
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})
 async def cancel_run(run_id: str, request: Request, response: Response, session: CsrfSession) -> RunStatus:
     run = await runs.request_run_cancellation(request.app.state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status == "cancelling":
         response.status_code = 202
     return run
@@ -145,10 +164,10 @@ async def run_result(run_id: str, request: Request, session: CurrentSession) -> 
     state: Any = request.app.state
     run = await runs.get_owned_run(state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     body = await runs.get_result_body(state.pool, run_id)
     if body is None:
-        raise HTTPException(404, f"No result: run {run.status}" if run.status in ("failed", "cancelled") else f"No result: run is {run.status}")
+        raise HTTPException(404, "This run has no result yet.")
     headers = {"Vary": "Accept-Encoding"}
     if "gzip" in request.headers.get("accept-encoding", ""):
         return Response(body, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"})

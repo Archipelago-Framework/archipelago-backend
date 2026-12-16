@@ -35,7 +35,7 @@ async def run_events(run_id: str, request: Request, session: CurrentSession) -> 
     redis: Redis = state.redis
     run = await runs.get_owned_run(state.pool, run_id, session.user_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "Run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     last_event_id = request.headers.get("last-event-id", "")
     key = clustered_key(run_id)
 

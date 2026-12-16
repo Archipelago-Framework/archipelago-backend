@@ -253,6 +253,5 @@ def split_logs(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], lis
 
 def without_elapsed(result_json: str | bytes) -> dict[str, Any]:
     result = json.loads(result_json)
-    result["clustering"].pop("elapsed_seconds")
-    result["explainability"]["attractors"].pop("elapsed_seconds", None)
+    result["search"]["pipeline"].pop("elapsed_seconds")
     return result

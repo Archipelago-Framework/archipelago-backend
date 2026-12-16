@@ -14,7 +14,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__, runner
 from app.db import apply_schema, auth, open_pool, runs
+from app.logs import setup_logging
 from app.redis_names import GROUP, PENDING_RUNS
+from app.request_log import RequestLogMiddleware
 from app.routes import router
 from app.settings import load_settings
 from app.supervisor import cancel_all, start_supervisor
@@ -23,8 +25,8 @@ from app.supervisor import cancel_all, start_supervisor
 REDIS_MAX_CONNECTIONS = 200
 SESSION_CLEANUP_SECONDS = 3600
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-logger = logging.getLogger(__name__)
+setup_logging("api")
+logger = logging.getLogger("app")
 
 settings = load_settings()
 
@@ -68,12 +70,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.redis = redis
     app.state.runner = client
 
-    for run_id in await runs.list_unexpired(pool):
+    unexpired = await runs.list_unexpired(pool)
+    for run_id in unexpired:
         start_supervisor(run_id, pool, redis, client)
+    logger.info("api started", extra={"version": __version__, "runner_url": settings.runner_url, "resumed_runs": len(unexpired)})
 
     cleanup = asyncio.create_task(_cleanup_sessions(pool), name="session-cleanup")
     try:
         yield
+        logger.info("api stopping")
     finally:
         cleanup.cancel()
         with suppress(asyncio.CancelledError):
@@ -94,4 +99,5 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "X-CSRF-Token", "Last-Event-ID"],
 )
+app.add_middleware(RequestLogMiddleware)
 app.include_router(router)
