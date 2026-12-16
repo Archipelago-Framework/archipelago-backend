@@ -36,12 +36,13 @@ wheels = [
 [[package]]
 name = "archipelago"
 version = "0.6.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#8a5014c4a863dd4630ff582fe2e6e5a4dbb30939" }
+source = { git = "https://github.com/Archipelago-Framework/archipelago#ed1dd22db81636e77fd5a61c11430793959ae75a" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "scikit-learn" },
     { name = "scipy" },
+    { name = "threadpoolctl" },
 ]
 
 [[package]]
