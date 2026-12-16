@@ -15,7 +15,6 @@ from app.routes import router
 from app.settings import load_settings
 from app.supervisor import cancel_all, start_supervisor
 
-# one per open SSE viewer (each blocked XREAD holds a connection) and per supervisor, plus headroom
 REDIS_MAX_CONNECTIONS = 200
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")

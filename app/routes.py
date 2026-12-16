@@ -3,6 +3,7 @@ import base64
 import binascii
 import gzip
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -20,7 +21,7 @@ from app import __version__, runner
 from app.db import queries
 from app.ids import is_run_id, mint_run_id
 from app.models import FINISHED_STATUSES, CreateRun, RenameRun, RunPage, RunStatus, Status
-from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, UPDATE, clustered_key
+from app.redis_names import ERROR, FINAL, JOB_CONFIG, JOB_RUN_ID, JOB_STREAM, PENDING_RUNS, PHASE, UPDATE, clustered_key, runner_logs_key
 from app.runner import RunnerRejected, RunnerUnavailable
 from app.supervisor import start_supervisor, write_abort
 
@@ -31,6 +32,7 @@ RUNS_PAGE_SIZE = 20
 STREAM_ID = re.compile(r"^\d+-\d+$")
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _sse(event: str, data: bytes, event_id: bytes | None = None) -> bytes:
@@ -51,7 +53,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
             raise ValueError
         return created_at, value["run_id"]
     except (ValueError, TypeError, KeyError, binascii.Error, json.JSONDecodeError) as e:
-        raise HTTPException(422, "invalid cursor") from e
+        raise HTTPException(422, "This page link is invalid.") from e
 
 
 # Uses Timestamp and Tie-breaker (run_id) for cursor
@@ -65,6 +67,7 @@ async def get_presets(request: Request) -> Response:
     try:
         body = await runner.presets(request.app.state.runner)
     except RunnerUnavailable as e:
+        logger.warning("fetching presets failed: %s", e.detail)
         raise HTTPException(502, str(e)) from e
     return Response(body, media_type="application/json")
 
@@ -74,12 +77,18 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
     state: Any = request.app.state
     redis: Redis = state.redis
     run = await queries.insert_run(state.pool, mint_run_id(), body)
-    # enqueue before starting the runner: if the API dies in between, what's left is a waiting job
-    # that recovery cleans up, not an EA running with logs that never expire
-    await redis.xadd(
-        PENDING_RUNS,
-        {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
-    )
+    # Enqueue before starting the runner, so a crash in between leaves a waiting job that recovery cleans up.
+    # The runner and the worker never create their streams (they write with NOMKSTREAM), so both are created here.
+    async with redis.pipeline(transaction=True) as pipe:
+        pipe.xadd(
+            PENDING_RUNS,
+            {JOB_RUN_ID: run.run_id, JOB_STREAM: "true" if run.stream else "false", JOB_CONFIG: run.clustering.model_dump_json()},
+        )
+        pipe.xgroup_create(runner_logs_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(runner_logs_key(run.run_id), "created")
+        pipe.xgroup_create(clustered_key(run.run_id), "created", id="$", mkstream=True)
+        pipe.xgroup_destroy(clustered_key(run.run_id), "created")
+        await pipe.execute()
     try:
         started = await runner.start(state.runner, run.run_id, run.preset, run.run_settings)
     except RunnerRejected as e:
@@ -89,6 +98,7 @@ async def create_run(body: CreateRun, request: Request) -> RunStatus:
         start_supervisor(run.run_id, state.pool, redis, state.runner, runner_done=True, abort_sent=True)
         raise HTTPException(422, str(e)) from e
     except RunnerUnavailable as e:
+        logger.warning("starting %s failed: %s", run.run_id, e.detail)
         await queries.set_failed(state.pool, run.run_id, "runner", str(e))
         await write_abort(redis, run.run_id, str(e))
         # the start may have reached the runner before the error, so the supervisor still polls and cancels it
@@ -119,7 +129,7 @@ async def list_runs(
 async def get_run(run_id: str, request: Request) -> RunStatus:
     run = await queries.get_run(request.app.state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     return run
 
 
@@ -127,7 +137,7 @@ async def get_run(run_id: str, request: Request) -> RunStatus:
 async def rename_run(run_id: str, body: RenameRun, request: Request) -> RunStatus:
     run = await queries.rename_run(request.app.state.pool, run_id, body.run_name) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     return run
 
 
@@ -142,10 +152,12 @@ async def delete_run(run_id: str, request: Request) -> Response:
         return Response(status_code=204)
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status in FINISHED_STATUSES:
-        raise HTTPException(409, "run cleanup is still in progress")
-    raise HTTPException(409, "run is still cancelling" if run.status == "cancelling" else "cancel the run before deleting it")
+        raise HTTPException(409, "This run is still being cleaned up. Try again in a moment.")
+    raise HTTPException(
+        409, "This run is still cancelling. Try again in a moment." if run.status == "cancelling" else "Cancel the run before deleting it."
+    )
 
 
 @router.post("/runs/{run_id}/cancel", responses={202: {"model": RunStatus}})
@@ -153,7 +165,7 @@ async def cancel_run(run_id: str, request: Request, response: Response) -> RunSt
     state: Any = request.app.state
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     if run.status in FINISHED_STATUSES:
         return run
     if run.status != "cancelling":
@@ -170,7 +182,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     redis: Redis = state.redis
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     last_event_id = request.headers.get("last-event-id", "")
     key = clustered_key(run_id)
 
@@ -256,10 +268,10 @@ async def run_result(run_id: str, request: Request) -> Response:
     state: Any = request.app.state
     run = await queries.get_run(state.pool, run_id) if is_run_id(run_id) else None
     if run is None:
-        raise HTTPException(404, "run not found")
+        raise HTTPException(404, "This run doesn't exist.")
     body = await queries.get_result_body(state.pool, run_id)
     if body is None:
-        raise HTTPException(404, f"no result: run {run.status}" if run.status in ("failed", "cancelled") else f"no result: run is {run.status}")
+        raise HTTPException(404, "This run has no result yet.")
     headers = {"Vary": "Accept-Encoding"}
     if "gzip" in request.headers.get("accept-encoding", ""):
         return Response(body, media_type="application/json", headers={**headers, "Content-Encoding": "gzip"})

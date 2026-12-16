@@ -191,12 +191,7 @@ def push_logs(client: redis.Redis, run_id: str, entries: list[dict[str, Any]]) -
     return pipe.execute()
 
 
-def split_logs(entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    return [e["data"] for e in entries if e["kind"] == "row"], [e["data"] for e in entries if e["kind"] == "event"]
-
-
 def without_elapsed(result_json: str | bytes) -> dict[str, Any]:
     result = json.loads(result_json)
-    result["clustering"].pop("elapsed_seconds")
-    result["explainability"]["attractors"].pop("elapsed_seconds", None)
+    result["search"]["pipeline"].pop("elapsed_seconds")
     return result

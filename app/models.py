@@ -1,30 +1,16 @@
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from archipelago import AttractorConfig, Config
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from archipelago import Config
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
-Status = Literal["queued", "running", "clustering", "done", "failed", "cancelling", "cancelled"]
+Status = Literal["queued", "running", "clustering", "analysing", "done", "failed", "cancelling", "cancelled"]
 Phase = Literal["runner", "clustering", "internal"]
 
-PROGRESS_STATUSES: list[Status] = ["queued", "running", "clustering"]
+PROGRESS_STATUSES: list[Status] = ["queued", "running", "clustering", "analysing"]
 FINISHED_STATUSES: list[Status] = ["done", "failed", "cancelled"]
 
 RunName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
-
-
-class RunAttractorConfig(AttractorConfig):
-    enabled: Literal[True] = True
-
-    @field_validator("enabled", mode="before")
-    @classmethod
-    def _enable_legacy_config(cls, value: Any) -> Any:
-        # Older clients and queued jobs may still send a false flag.
-        return True if value is False else value
-
-
-class RunClusteringConfig(Config):
-    attractors: RunAttractorConfig = Field(default_factory=RunAttractorConfig)
 
 
 class CreateRun(BaseModel):
@@ -34,7 +20,7 @@ class CreateRun(BaseModel):
     preset: str
     run_settings: dict[str, Any]
     stream: bool = False
-    clustering: RunClusteringConfig
+    clustering: Config
 
 
 class RenameRun(BaseModel):
@@ -59,8 +45,10 @@ class RunStatus(BaseModel):
     error: RunError | None
     created_at: datetime
     updated_at: datetime
-    started_at: datetime | None
-    finished_at: datetime | None
+    search_started_at: datetime | None
+    clustering_started_at: datetime | None
+    analysis_started_at: datetime | None
+    run_ended_at: datetime | None
 
 
 class RunPage(BaseModel):
