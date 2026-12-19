@@ -192,10 +192,10 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
         for updates, chunk in enumerate(chunks(r, run_id, after, last_entry), start=1):
             rows += len(chunk.rows)
             events += len(chunk.events)
+            # A streamed run clusters as it goes, so it moves from running straight to analysing.
             if chunk.ended:
                 logs_done = time.monotonic()
                 log.info("runner logs complete", extra={"rows": rows, "events": events})
-                write(r, run_id, {STATUS: CLUSTERING})
             tick = time.monotonic()
             update = cs.cluster(chunk.rows, chunk.events)
             clustering_seconds += time.monotonic() - tick

@@ -79,9 +79,9 @@ def test_streamed_backlog_matches_the_module_without_sleeping(
 
     entries = clustered(sync_redis)
     assert len(entries) > 4 and sleeps == []
-    # clustering comes as the update covering run_end is made, analysing once finish() has clustered the rest
-    assert entries[-4] == CLUSTERING and entries[-2] == ANALYSING
-    assert all(b"update" in e and b"covers" in e for e in entries[:-4] + [entries[-3]])
+    # a streamed run has no clustering step: analysing comes once finish() has clustered the rest
+    assert entries[-2] == ANALYSING and CLUSTERING not in entries
+    assert all(b"update" in e and b"covers" in e for e in entries[:-2])
     assert without_elapsed(entries[-1][b"final"]) == without_elapsed(reference.finish().model_dump_json())
 
 
@@ -105,7 +105,7 @@ def test_streamed_job_recovers_from_its_last_update(
 
     entries = clustered(sync_redis)
     assert entries[0] == {b"covers": covered, b"update": b"{}"}
-    assert [e for e in entries if b"status" in e] == [CLUSTERING, ANALYSING]
+    assert [e for e in entries if b"status" in e] == [ANALYSING]
     new_covers = [stream_id(e[b"covers"]) for e in entries[1:-1] if b"covers" in e]
     assert new_covers and new_covers[0] > stream_id(covered) and new_covers == sorted(set(new_covers))
     assert new_covers[-1] == stream_id(ids[-1])

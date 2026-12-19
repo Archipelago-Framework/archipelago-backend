@@ -16,7 +16,6 @@ ABORT = b"abort"
 # clustered entry fields: COVERS + UPDATE, STATUS, FINAL, or PHASE + ERROR
 COVERS = b"covers"
 UPDATE = b"update"
-# the worker's own steps once the runner has ended: CLUSTERING, then ANALYSING
 STATUS = b"status"
 CLUSTERING = b"clustering"
 ANALYSING = b"analysing"
