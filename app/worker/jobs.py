@@ -125,6 +125,20 @@ def run_child(url: str, name: str, run_id: str, stream: bool, config_json: bytes
         sys.exit(1)
 
 
+# What the last update covered, looking back past status entries, which carry none; None before the first update.
+# Pages are small because updates can be large and only a few status entries follow the last one.
+def last_covers(r: redis.Redis, run_id: str, last: Entry) -> bytes | None:
+    entry_id, fields = last
+    while COVERS not in fields:
+        page = r.xrevrange(clustered_key(run_id), b"(" + entry_id, "-", count=4)
+        for entry_id, fields in page:
+            if COVERS in fields:
+                break
+        if not page:
+            return None
+    return fields[COVERS]
+
+
 def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> None:
     config = Config.model_validate_json(config_json)
     if not r.exists(clustered_key(run_id)):
@@ -138,7 +152,7 @@ def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> No
     log.info("clustering started", extra={"mode": "stream" if stream else "batch", "config": config.model_dump(mode="json")})
     try:
         if stream:
-            run_streamed(r, run_id, config, last[0][1][COVERS] if last else None)
+            run_streamed(r, run_id, config, last_covers(r, run_id, last[0]) if last else None)
         else:
             run_batch(r, run_id, config)
     except (RunnerFailed, ClusteringError) as e:
@@ -192,10 +206,10 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
         for updates, chunk in enumerate(chunks(r, run_id, after, last_entry), start=1):
             rows += len(chunk.rows)
             events += len(chunk.events)
+            # A streamed run clusters as it goes, so it moves from running straight to analysing.
             if chunk.ended:
                 logs_done = time.monotonic()
                 log.info("runner logs complete", extra={"rows": rows, "events": events})
-                write(r, run_id, {STATUS: CLUSTERING})
             tick = time.monotonic()
             update = cs.cluster(chunk.rows, chunk.events)
             clustering_seconds += time.monotonic() - tick

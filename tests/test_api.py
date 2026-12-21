@@ -392,7 +392,14 @@ async def test_attractors_reach_sse_and_the_stored_result(
 
     run = (await api.get(path)).json()
     assert run["status"] == "done" and run["error"] is None
-    steps = [datetime.fromisoformat(run[key]) for key in ("search_started_at", "clustering_started_at", "analysis_started_at", "run_ended_at")]
+    # A streamed run clusters as it goes, so it never enters the clustering status.
+    assert (run["clustering_started_at"] is None) == stream
+    keys = (
+        ("search_started_at", "analysis_started_at", "run_ended_at")
+        if stream
+        else ("search_started_at", "clustering_started_at", "analysis_started_at", "run_ended_at")
+    )
+    steps = [datetime.fromisoformat(run[key]) for key in keys]
     assert steps == sorted(steps)
 
 
