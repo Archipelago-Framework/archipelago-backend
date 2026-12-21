@@ -115,6 +115,25 @@ def test_streamed_job_recovers_from_its_last_update(
     assert result["analyses"]["attractors"] == batch["analyses"]["attractors"]
 
 
+# A worker that crashed during the analyses left the analysing status after its last update; the re-claim must look past it.
+# Six statuses (crashing again and again) reach past the first page recovery reads back.
+@pytest.mark.parametrize("statuses", [1, 6])
+def test_streamed_job_recovers_after_the_analysing_status(sync_redis: redis.Redis, log_entries: list[dict[str, Any]], statuses: int) -> None:
+    ids = push_logs(sync_redis, SYNTHETIC_RUN_ID, log_entries)
+    sync_redis.xadd(CLUSTERED, {"covers": ids[-1], "update": "{}"})
+    for _ in range(statuses):
+        sync_redis.xadd(CLUSTERED, ANALYSING)
+    reference = ClusterStream(CONFIG)
+    reference.cluster(*split_logs(log_entries))
+
+    jobs.run_job(sync_redis, SYNTHETIC_RUN_ID, True, CONFIG.model_dump_json().encode())
+
+    entries = clustered(sync_redis)
+    assert [e for e in entries if b"status" in e] == [ANALYSING] * (statuses + 1)
+    assert not any(b"covers" in e for e in entries[1:])
+    assert without_elapsed(entries[-1][b"final"]) == without_elapsed(reference.finish().model_dump_json())
+
+
 def test_backlog_longer_than_one_read_is_processed_fully_and_in_order(
     sync_redis: redis.Redis, log_entries: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
