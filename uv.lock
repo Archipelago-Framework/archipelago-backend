@@ -35,13 +35,14 @@ wheels = [
 
 [[package]]
 name = "archipelago"
-version = "0.6.1"
-source = { git = "https://github.com/Archipelago-Framework/archipelago#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
+version = "0.8.0"
+source = { git = "https://github.com/Archipelago-Framework/archipelago#58f397d819afca61559098da68458e727adc78ea" }
 dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "scikit-learn" },
     { name = "scipy" },
+    { name = "threadpoolctl" },
 ]
 
 [package.optional-dependencies]
@@ -51,7 +52,7 @@ kernels = [
 
 [[package]]
 name = "archipelago-backend"
-version = "0.2.0"
+version = "0.3.0"
 source = { virtual = "." }
 dependencies = [
     { name = "archipelago" },
@@ -98,7 +99,7 @@ dev = [
 [[package]]
 name = "archipelago-kernels"
 version = "0.1.0"
-source = { git = "https://github.com/Archipelago-Framework/archipelago?subdirectory=rust#26c3cae1b4caec119cb3eb07bd9f19d5d26ae250" }
+source = { git = "https://github.com/Archipelago-Framework/archipelago?subdirectory=rust#58f397d819afca61559098da68458e727adc78ea" }
 
 [[package]]
 name = "certifi"

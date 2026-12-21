@@ -1,6 +1,6 @@
 [project]
 name = "archipelago-backend"
-version = "0.2.0"
+version = "0.3.0"
 description = "Backend for Archipelago: explainability platform for island-model distributed Evolutionary Algorithms"
 readme = "README.md"
 license = "MIT"
