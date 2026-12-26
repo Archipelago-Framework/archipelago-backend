@@ -1,23 +1,11 @@
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
+from uuid import UUID
 
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from app.models import FINISHED_STATUSES, PROGRESS_STATUSES, CreateRun, Phase, RunError, RunStatus, Status
-
-
-async def open_pool(url: str) -> AsyncConnectionPool:
-    pool = AsyncConnectionPool(url, open=False, kwargs={"row_factory": dict_row})
-    await pool.open(wait=True)
-    return pool
-
-
-async def apply_schema(pool: AsyncConnectionPool) -> None:
-    async with pool.connection() as conn:
-        await conn.execute(Path(__file__).with_name("schema.sql").read_text())
+from app.models.runs import FINISHED_STATUSES, PROGRESS_STATUSES, CreateRun, Phase, RunError, RunStatus, Status
 
 
 def _to_run_status(row: dict[str, Any]) -> RunStatus:
@@ -40,11 +28,11 @@ def _to_run_status(row: dict[str, Any]) -> RunStatus:
     )
 
 
-async def insert_run(pool: AsyncConnectionPool, run_id: str, body: CreateRun) -> RunStatus:
+async def insert_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID, body: CreateRun) -> RunStatus:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "INSERT INTO runs (run_id, run_name, stream, preset, run_settings, clustering) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
-            (run_id, body.run_name, body.stream, body.preset, Jsonb(body.run_settings), Jsonb(body.clustering.model_dump(mode="json"))),
+            "INSERT INTO runs (run_id, user_id, run_name, stream, preset, run_settings, clustering) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
+            (run_id, user_id, body.run_name, body.stream, body.preset, Jsonb(body.run_settings), Jsonb(body.clustering.model_dump(mode="json"))),
         )
         row = await cur.fetchone()
     assert row is not None
@@ -58,32 +46,39 @@ async def get_run(pool: AsyncConnectionPool, run_id: str) -> RunStatus | None:
     return _to_run_status(row) if row else None
 
 
-async def rename_run(pool: AsyncConnectionPool, run_id: str, run_name: str) -> RunStatus | None:
+async def get_owned_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> RunStatus | None:
+    async with pool.connection() as conn:
+        cur = await conn.execute("SELECT * FROM runs WHERE run_id = %s AND user_id = %s", (run_id, user_id))
+        row = await cur.fetchone()
+    return _to_run_status(row) if row else None
+
+
+async def rename_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID, run_name: str) -> RunStatus | None:
     async with pool.connection() as conn:
         cur = await conn.execute(
             "UPDATE runs SET run_name = %s, "
             "updated_at = CASE WHEN run_name IS DISTINCT FROM %s THEN now() ELSE updated_at END "
-            "WHERE run_id = %s RETURNING *",
-            (run_name, run_name, run_id),
+            "WHERE run_id = %s AND user_id = %s RETURNING *",
+            (run_name, run_name, run_id, user_id),
         )
         row = await cur.fetchone()
     return _to_run_status(row) if row else None
 
 
-async def delete_run(pool: AsyncConnectionPool, run_id: str) -> bool:
+async def delete_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> bool:
     async with pool.connection() as conn:
         cur = await conn.execute(
-            "DELETE FROM runs WHERE run_id = %s AND status = ANY(%s) AND streams_expired",
-            (run_id, FINISHED_STATUSES),
+            "DELETE FROM runs WHERE run_id = %s AND user_id = %s AND status = ANY(%s) AND streams_expired",
+            (run_id, user_id, FINISHED_STATUSES),
         )
     return cur.rowcount == 1
 
 
 async def list_runs(
-    pool: AsyncConnectionPool, limit: int, status: Status | None, preset: str | None, before: tuple[datetime, str] | None
+    pool: AsyncConnectionPool, user_id: UUID, limit: int, status: Status | None, preset: str | None, before: tuple[datetime, str] | None
 ) -> list[RunStatus]:
-    conditions = []
-    values: list[Any] = []
+    conditions = ["user_id = %s"]
+    values: list[Any] = [user_id]
     if status is not None:
         conditions.append("status = %s")
         values.append(status)
@@ -93,7 +88,7 @@ async def list_runs(
     if before is not None:
         conditions.append("(created_at, run_id) < (%s, %s)")
         values.extend(before)
-    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    where = " WHERE " + " AND ".join(conditions)
     async with pool.connection() as conn:
         cur = await conn.execute(
             f"SELECT * FROM runs{where} ORDER BY created_at DESC, run_id DESC LIMIT %s",
@@ -134,6 +129,21 @@ async def set_cancelling(pool: AsyncConnectionPool, run_id: str) -> None:
             "UPDATE runs SET status = 'cancelling', updated_at = now() WHERE run_id = %s AND status = ANY(%s)",
             (run_id, PROGRESS_STATUSES),
         )
+
+
+# Also returns the status the run was cancelled from, or None when it was already cancelling or finished.
+async def cancel_owned_run(pool: AsyncConnectionPool, run_id: str, user_id: UUID) -> tuple[RunStatus, Status | None] | None:
+    async with pool.connection() as conn, conn.transaction():
+        cur = await conn.execute("SELECT * FROM runs WHERE run_id = %s AND user_id = %s FOR UPDATE", (run_id, user_id))
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        if row["status"] not in PROGRESS_STATUSES:
+            return _to_run_status(row), None
+        cur = await conn.execute("UPDATE runs SET status = 'cancelling', updated_at = now() WHERE run_id = %s RETURNING *", (run_id,))
+        cancelled = await cur.fetchone()
+    assert cancelled is not None
+    return _to_run_status(cancelled), row["status"]
 
 
 async def save_result(pool: AsyncConnectionPool, run_id: str, body: bytes) -> None:

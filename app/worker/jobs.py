@@ -145,7 +145,7 @@ def run_job(r: redis.Redis, run_id: str, stream: bool, config_json: bytes) -> No
         log.info("job skipped", extra={"reason": "run already finished and cleaned up"})
         return
     last = r.xrevrange(clustered_key(run_id), count=1)
-    # a final or error entry means an earlier delivery already finished this job
+    # A final or error entry means an earlier delivery already finished this job
     if last and (FINAL in last[0][1] or ERROR in last[0][1]):
         log.info("job skipped", extra={"reason": "an earlier delivery already finished it"})
         return
@@ -182,7 +182,7 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
     ended = False
     last_entry: float | None = None
     if covers is not None:
-        # crash recovery: rebuild the state from the logs already clustered, in pages of READ_COUNT, writing nothing
+        # Crash recovery: rebuild the state from the logs already clustered, in pages of READ_COUNT, writing nothing
         start: str | bytes = "-"
         replayed = 0
         while True:
@@ -227,8 +227,8 @@ def run_streamed(r: redis.Redis, run_id: str, config: Config, covers: bytes | No
                         "backlog": chunk.full,
                     },
                 )
-            # at most one cluster() per tick: tiny updates each re-send drifting percentiles and weights, bloating clustered and every SSE replay
-            # a full read means a backlog, and sleeping would cap catching up at READ_COUNT rows per tick
+            # At most one cluster() per tick: tiny updates each re-send drifting percentiles and weights, bloating clustered and every SSE replay
+            # A full read means a backlog, and sleeping would cap catching up at READ_COUNT rows per tick
             if not (chunk.ended or chunk.full):
                 time.sleep(max(0.0, tick + UPDATE_INTERVAL_SECONDS - time.monotonic()))
 
