@@ -21,7 +21,7 @@ ANALYSING = {b"status": b"analysing"}
 URL = os.environ["ARCHIPELAGO_REDIS_URL"]
 
 
-# the synthetic run is short, so let streamed runs go live early and produce real updates
+# The synthetic run is short, so let streamed runs go live early and produce real updates
 @pytest.fixture(autouse=True)
 def short_warm_up(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("archipelago.stream.WARMUP_ROWS", 50)

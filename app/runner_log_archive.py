@@ -8,7 +8,7 @@ import time
 from psycopg_pool import AsyncConnectionPool
 from redis.asyncio import Redis
 
-from app.db import queries
+from app.db import runs
 from app.redis_names import DATA, KIND, runner_logs_key
 
 READ_COUNT = 2000
@@ -54,7 +54,7 @@ class RunLogArchive:
                 self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)
 
     async def _archive_from_checkpoint(self) -> None:
-        chunk_number, self.last_stream_id = await queries.get_run_log_checkpoint(self.pool, self.run_id)
+        chunk_number, self.last_stream_id = await runs.get_run_log_checkpoint(self.pool, self.run_id)
         while True:
             # The runner writes small batches, so gather up to FILL_SECONDS of them into one chunk.
             entries: list[Entry] = []
@@ -70,7 +70,7 @@ class RunLogArchive:
                     entries.extend(response[0][1])
             last_stream_id = entries[-1][0].decode()
             body = await asyncio.to_thread(_compress_entries, entries)
-            await queries.save_run_log_chunk(self.pool, self.run_id, chunk_number + 1, last_stream_id, body)
+            await runs.save_run_log_chunk(self.pool, self.run_id, chunk_number + 1, last_stream_id, body)
             chunk_number += 1
             self.last_stream_id = last_stream_id
             logger.debug(

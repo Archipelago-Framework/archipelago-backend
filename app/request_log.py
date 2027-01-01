@@ -24,6 +24,8 @@ class RequestLogMiddleware:
         rid = given if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", given) else uuid.uuid4().hex[:16]
         # Left set: uvicorn logs an unhandled error after this returns, in the same task, and should carry the id too.
         logs.request_id.set(rid)
+        # Cleared for each request; the auth checks set it once the user is known.
+        logs.user_id.set(None)
         status = 500
         start = time.perf_counter()
 
@@ -39,7 +41,8 @@ class RequestLogMiddleware:
         finally:
             client = scope.get("client")
             logger.log(
-                logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO,
+                # A 401 is the normal answer to a logged-out or expired browser, not a problem worth a warning.
+                logging.ERROR if status >= 500 else logging.WARNING if status >= 400 and status != 401 else logging.INFO,
                 "request handled",
                 extra={
                     "method": scope["method"],

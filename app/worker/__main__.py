@@ -92,7 +92,7 @@ def process_next(r: redis.Redis, name: str, url: str) -> None:
                 extra={"job_id": job_id.decode(), "delivery": deliveries, "reclaimed": reclaimed, "stream": fields[JOB_STREAM] == b"true"},
             )
             run_in_child(r, url, name, job_id, run_id, fields[JOB_STREAM] == b"true", fields[JOB_CONFIG])
-        # ack last: until then a crash leaves the job pending for another worker to claim
+        # Ack last: until then a crash leaves the job pending for another worker to claim
         r.xack(PENDING_RUNS, GROUP, job_id)
         r.xdel(PENDING_RUNS, job_id)
         log.info("job finished", extra={"duration_seconds": round(time.monotonic() - start, 1)})

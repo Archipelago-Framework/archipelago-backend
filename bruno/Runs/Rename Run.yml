@@ -1,0 +1,30 @@
+info:
+  name: Rename Run
+  type: http
+  seq: 9
+
+http:
+  method: PATCH
+  url: "{{base_url}}/runs/{{run_id}}"
+  headers:
+    - name: Origin
+      value: "{{origin}}"
+    - name: X-CSRF-Token
+      value: "{{csrf_token}}"
+    - name: Accept
+      value: application/json
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "run_name": "TSP Baseline"
+      }
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true

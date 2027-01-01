@@ -10,6 +10,7 @@ from typing import Any
 # Set per request (API) or per job and supervisor task, and added to every record logged under them.
 request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 run_id: ContextVar[str | None] = ContextVar("run_id", default=None)
+user_id: ContextVar[str | None] = ContextVar("user_id", default=None)
 
 # uvicorn also attaches a copy of its message with terminal colour codes.
 _STANDARD = set(logging.makeLogRecord({}).__dict__) | {"message", "asctime", "taskName", "color_message"}
@@ -23,7 +24,7 @@ def _fields(record: logging.LogRecord, static: dict[str, str], formatter: loggin
         "logger": record.name,
         "msg": record.getMessage(),
     }
-    for name, var in (("request_id", request_id), ("run_id", run_id)):
+    for name, var in (("request_id", request_id), ("user_id", user_id), ("run_id", run_id)):
         if (value := var.get()) is not None:
             fields[name] = value
     fields.update((key, value) for key, value in record.__dict__.items() if key not in _STANDARD and value is not None)
